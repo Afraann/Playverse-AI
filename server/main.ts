@@ -647,5 +647,8 @@ if (import.meta.main) {
   if (!env('PUBLIC_URL')?.trim()) console.warn('PUBLIC_URL is not set: /v1/voice/start will answer not_set_up.')
   setInterval(sweep, 60_000)
   console.log(`tracing to Zespan: ${observer.enabled ? 'on' : 'off'}; tool origins: ${origins.join(', ') || 'none'}`)
-  Deno.serve({ port: PORT, hostname }, handler)
+  // AGENT_PORT lets a second server run beside the first; anything that is not a port falls back to PORT.
+  const asked = Number(env('AGENT_PORT'))
+  const port = Number.isInteger(asked) && asked > 0 && asked < 65536 ? asked : PORT
+  Deno.serve({ port, hostname }, handler)
 }
