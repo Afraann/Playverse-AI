@@ -38,12 +38,51 @@ Two tools are fixed and belong to the gateway, not the app:
 Everything else answers 404; calls without credentials answer 401. Voice tool routes always answer HTTP 200 with a
 sentence the voice can say.
 
+## Typed chat
+
+A typed chat is the second way in, beside a voice call: the app sends each turn to `POST /v1/turn` and passes the
+stream on to the person's browser. The server keeps nothing between turns; the app stores the conversation and sends
+its recent `history` with each turn. The `input` is `{ "kind": "say", "text" }` for a typed message, or
+`{ "kind": "confirmed", "toolCallId", "ok", "message" }` after the person tapped Yes or No on a proposal.
+
+The answer is a stream of server-sent events, each a JSON object with a `type`:
+
+| Event | Meaning |
+|---|---|
+| `thinking` | the model is working |
+| `tool_start`, `tool_end` | a tool runs (`name`, and the tool's `label` to show), then ends (`ok`) |
+| `text` | the answer's words |
+| `confirm` | an action tool returned a proposal: show it and ask for Yes or No |
+| `done` | the turn ended: the new `history`, the `outcome` (`answered`, `confirm` or `limit`), usage and model |
+| `error` | the turn failed, with a `code` |
+
+Two optional headers tie a turn to a conversation in the traces: `X-Session-Id` (the conversation's id) and
+`X-User-Id` (the person's id), each up to 64 letters, digits or `._:-`. Anything else is ignored.
+
+## Retrieval tools
+
+A tool that searches a knowledge store is an ordinary read tool with `"kind": "retrieval"` in its listing. The server
+does not search anything itself: bring your own knowledge store (a vector index, a keyword index, both) behind your
+tool server, and return its results in this shape:
+
+```
+{ "ok": true, "data": {
+    "covered": true,
+    "results": [ { "id": "doc.md#3@v2", "source": "...", "heading": "...", "text": "...", "score": 0.71 } ],
+    "store": "guide", "model": "...", "timing": { "embedMs": 120, "searchMs": 8 } } }
+```
+
+`covered` says whether anything found is close enough to answer from; the system prompt decides what the model does
+when it is not. For such a result the trace gets a retrieval span under the tool's span: the store, how many results
+were asked for and returned, and each result's id and score (up to 50). The results' text is never put in the span.
+
 ## Tool protocol
 
 The app implements a small HTTP tool server. Every request carries `Authorization: Bearer <call token>`.
 
-- `GET <tools url>` returns `{ "tools": [ { name, description, input, risk, label } ] }`. `input` is a JSON Schema;
-  `risk` is `read` or `confirm`; `label` is shown while the tool runs. Names match `[a-z_]{1,40}`.
+- `GET <tools url>` returns `{ "tools": [ { name, description, input, risk, label, kind? } ] }`. `input` is a JSON
+  Schema; `risk` is `read` or `confirm`; `label` is shown while the tool runs; `kind` is optional, `retrieval` for a
+  tool that searches a knowledge store (see Retrieval tools). Names match `[a-z_]{1,40}`.
 - `POST <tools url>/<name>` with `{ "input": { ... } }` returns a result:
   - `{ "ok": true, "data": ... }`
   - `{ "ok": true, "needsConfirmation": { id, action, args, summary, spokenYes } }`: an action tool never acts; it
@@ -79,9 +118,10 @@ Names only; set them in `.env.local` (not committed).
 | `ALLOWED_TOOL_ORIGINS` | comma-separated tool server origins |
 | `PUBLIC_URL` | the public URL HeyKoala reaches (your tunnel); without it `/v1/voice/start` answers `not_set_up` |
 | `AGENT_HOST` | bind address, default `127.0.0.1` |
+| `AGENT_PORT` | port, default 8787; lets a second server run beside the first |
 | `ZESPAN_API_KEY`, `ZESPAN_BASE_URL`, `ZESPAN_CAPTURE_TEXT`, `ZESPAN_ENVIRONMENT` | optional tracing |
 
-The probe script also reads `HEYKOALA_VOICE_API`. The port is fixed at 8787.
+The probe script also reads `HEYKOALA_VOICE_API`.
 
 ## Run it
 
