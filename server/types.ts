@@ -33,6 +33,7 @@ export interface ToolSpec {
   input: JsonSchema // JSON Schema of the input object
   risk: 'read' | 'confirm'
   label: string // what Pixel shows while it runs, e.g. 'Checking the floor…'
+  kind?: 'retrieval' // the tool searches a knowledge store; its result is traced as a retrieval
 }
 
 export type ProviderConfig =

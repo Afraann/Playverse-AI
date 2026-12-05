@@ -37,10 +37,36 @@ const provider = trace.provider({
 const tools = trace.tools({
   async list() {
     await pause(40)
-    return [{ name: 'get_floor', description: 'The floor now.', input: {}, risk: 'read', label: 'Checking the floor…' }]
+    return [
+      { name: 'get_floor', description: 'The floor now.', input: {}, risk: 'read' as const, label: 'Checking the floor…' },
+      {
+        name: 'search_guide',
+        description: 'Searches the guide.',
+        input: {},
+        risk: 'read' as const,
+        label: 'Looking in the guide…',
+        kind: 'retrieval' as const,
+      },
+    ]
   },
-  async call() {
+  async call(name) {
     await pause(120)
+    if (name === 'search_guide') {
+      return {
+        ok: true,
+        data: {
+          covered: true,
+          store: 'guide',
+          model: 'made-up-embedder',
+          timing: { embedMs: 30, searchMs: 12 },
+          results: [
+            { id: 'made-up-1', source: 'made-up.md', heading: 'Made up', text: 'Made-up text one.', score: 0.82 },
+            { id: 'made-up-2', source: 'made-up.md', heading: 'Made up', text: 'Made-up text two.', score: 0.71 },
+            { id: 'made-up-3', source: 'made-up.md', heading: 'Made up', text: 'Made-up text three.', score: 0.55 },
+          ],
+        },
+      }
+    }
     return { ok: true, data: { free: ['PC 3'] } }
   },
 })
@@ -54,6 +80,7 @@ const input = {
 }
 await provider.complete(input)
 await tools.call('get_floor', {})
+await tools.call('search_guide', { query: 'How do I do a made-up thing?', count: 3 })
 await provider.complete(input)
 trace.event({ type: 'text', text: 'PC 3 is free.' })
 trace.event({
@@ -63,7 +90,7 @@ trace.event({
   usage: { input: 1860, output: 32 },
   model,
   servedBy: 'Amazon Bedrock',
-  toolNames: ['get_floor'],
+  toolNames: ['get_floor', 'search_guide'],
 })
 trace.end()
 await observer.flush()

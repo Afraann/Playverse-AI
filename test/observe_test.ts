@@ -299,3 +299,89 @@ Deno.test('spans Zespan rejects are counted, and another address can be given', 
   assert.deepEqual(observer.stats(), { sent: 0, failed: 1, lastProblem: 'rejected by Zespan' })
   assert.equal(JSON.parse(partial.sent[0].body).resourceSpans[0].resource.attributes[1].value.stringValue, 'demo')
 })
+
+// ---- the retrieval span ----
+
+const RETRIEVAL_DATA = {
+  covered: true,
+  store: 'guide',
+  model: 'embed-model-x',
+  timing: { embedMs: 30, searchMs: 12 },
+  results: [
+    { id: 'doc-a', source: 'a.md', heading: 'H', text: 'CHUNK-TEXT-A', score: 0.82 },
+    { id: 'doc-b', source: 'b.md', heading: 'H', text: 'CHUNK-TEXT-B', score: 0.5 },
+  ],
+}
+
+async function retrievalTurn(options: { captureText?: boolean; result?: ToolResult; kind?: 'retrieval' }) {
+  const { sent, fetcher } = fakeFetch()
+  const observer = makeObserver({ apiKey: 'zsp_test', captureText: options.captureText, fetch: fetcher, now: clock() })
+  const trace = observer.turn({ provider: CONFIG, inputKind: 'say' })
+  const tools = trace.tools({
+    list: () =>
+      Promise.resolve([
+        { name: 'search_guide', description: 'd', input: {}, risk: 'read' as const, label: 'l', kind: options.kind },
+      ]),
+    call: () => Promise.resolve(options.result ?? { ok: true as const, data: RETRIEVAL_DATA }),
+  })
+  await tools.list()
+  await tools.call('search_guide', { query: 'QUERY-WORDS', count: 4 })
+  trace.end()
+  await observer.flush()
+  return sent[0]
+}
+
+function retrievalSpans(sent: Sent) {
+  return spansOf(sent).filter((span) => span.name.startsWith('retrieval'))
+}
+
+Deno.test('a retrieval tool adds a child span with ids and scores, and no text with capture off', async () => {
+  const sent = await retrievalTurn({ kind: 'retrieval' })
+  const [span] = retrievalSpans(sent)
+  const tool = spansOf(sent).find((item) => item.name === 'execute_tool search_guide')!
+  assert.equal(retrievalSpans(sent).length, 1)
+  assert.equal(span.name, 'retrieval guide')
+  assert.equal(span.parentSpanId, tool.spanId)
+  assert.equal(attribute(span, 'gen_ai.operation.name'), 'retrieval')
+  assert.equal(attribute(span, 'zespan.span_kind'), 'retriever')
+  assert.equal(attribute(span, 'gen_ai.data_source.id'), 'guide')
+  assert.equal(attribute(span, 'zespan.retrieval.store'), 'guide')
+  assert.equal(attribute(span, 'zespan.retrieval.top_k'), 4)
+  assert.equal(attribute(span, 'zespan.retrieval.returned'), 2)
+  assert.equal(attribute(span, 'zespan.retrieval.empty'), false)
+  assert.equal(attribute(span, 'retrieval.covered'), true)
+  assert.equal(attribute(span, 'retrieval.embedding_model'), 'embed-model-x')
+  assert.equal(attribute(span, 'retrieval.embed_ms'), 30)
+  assert.equal(attribute(span, 'retrieval.search_ms'), 12)
+  assert.deepEqual(attribute(span, 'zespan.retrieval.doc_ids'), { values: [{ stringValue: 'doc-a' }, { stringValue: 'doc-b' }] })
+  assert.deepEqual(attribute(span, 'zespan.retrieval.doc_scores'), { values: [{ stringValue: '0.82' }, { stringValue: '0.5' }] })
+  assert.deepEqual(JSON.parse(attribute(span, 'gen_ai.retrieval.documents') as string), [
+    { id: 'doc-a', score: 0.82 },
+    { id: 'doc-b', score: 0.5 },
+  ])
+  assert.equal(BigInt(span.endTimeUnixNano) - BigInt(span.startTimeUnixNano), 42_000_000n)
+  assert.equal(attribute(span, 'gen_ai.retrieval.query.text'), undefined)
+  assert.ok(!sent.body.includes('QUERY-WORDS'))
+  assert.ok(!sent.body.includes('CHUNK-TEXT'))
+})
+
+Deno.test('with text on, the query is on the retrieval span and the chunks are not', async () => {
+  const sent = await retrievalTurn({ kind: 'retrieval', captureText: true })
+  const [span] = retrievalSpans(sent)
+  assert.equal(attribute(span, 'gen_ai.retrieval.query.text'), 'QUERY-WORDS')
+  assert.ok(!JSON.stringify(span).includes('CHUNK-TEXT'))
+})
+
+Deno.test('a malformed result, a failed tool and a tool without a kind add no retrieval span', async () => {
+  const malformed: ToolResult[] = [
+    { ok: true, data: { covered: 'yes', results: [] } },
+    { ok: true, data: { covered: true, results: [{ id: 1, score: 'x' }] } },
+    { ok: true, data: { covered: true, results: null } },
+    { ok: true, data: null },
+    { ok: true, data: 'text' },
+  ]
+  for (const result of malformed) assert.equal(retrievalSpans(await retrievalTurn({ kind: 'retrieval', result })).length, 0)
+  const failed: ToolResult = { ok: false, code: 'unavailable', message: 'm' }
+  assert.equal(retrievalSpans(await retrievalTurn({ kind: 'retrieval', result: failed })).length, 0)
+  assert.equal(retrievalSpans(await retrievalTurn({})).length, 0)
+})

@@ -71,6 +71,7 @@ export interface Observer {
 const DEFAULT_BASE_URL = 'https://api.zespan.com'
 const SEND_TIMEOUT_MS = 5000
 const TEXT_LIMIT = 4000 // characters of one piece of text; longer is cut
+const MAX_DOCUMENTS = 50 // documents of one retrieval that are listed
 const KIND_INTERNAL = 1
 const KIND_CLIENT = 3
 const STATUS_ERROR = 2
@@ -161,6 +162,7 @@ export function makeObserver(options: ObserveOptions = {}): Observer {
     let ended = false
     let modelCalls = 0
     let toolCalls = 0
+    const retrievalTools = new Set<string>() // names of the listed tools whose spec says kind: 'retrieval'
 
     function open(name: string, kind: number, attributes: Attributes, parent?: Span): Span {
       const span: Span = {
@@ -183,6 +185,45 @@ export function makeObserver(options: ObserveOptions = {}): Observer {
       span.end = now()
       Object.assign(span.attributes, attributes)
       span.error = error
+    }
+
+    // The retrieval span: a child of the tool's span, with the documents' ids and scores. Never the chunks' text.
+    function traceRetrieval(parent: Span, name: string, input: Record<string, unknown>, result: ToolResult) {
+      if (!result.ok || !('data' in result)) return
+      const found = retrievalOf(result.data)
+      if (!found) return
+      const store = typeof found.store === 'string' && found.store ? found.store : name
+      const asked = numberOf(input.top_k) ?? numberOf(input.count)
+      const documents = found.results.slice(0, MAX_DOCUMENTS).map(({ id, score }) => ({ id, score }))
+      const embedMs = numberOf(found.timing?.embedMs)
+      const searchMs = numberOf(found.timing?.searchMs)
+      const span = open(
+        `retrieval ${store}`,
+        KIND_INTERNAL,
+        {
+          'gen_ai.operation.name': 'retrieval',
+          'zespan.span_kind': 'retriever',
+          'gen_ai.data_source.id': store,
+          'zespan.retrieval.store': store,
+          'zespan.retrieval.top_k': asked ?? found.results.length,
+          'zespan.retrieval.returned': found.results.length,
+          'zespan.retrieval.empty': found.results.length === 0,
+          'zespan.retrieval.doc_ids': documents.map((item) => item.id),
+          'zespan.retrieval.doc_scores': documents.map((item) => String(item.score)),
+          'gen_ai.retrieval.documents': JSON.stringify(documents),
+          'retrieval.covered': found.covered,
+          'retrieval.embedding_model': typeof found.model === 'string' ? found.model : undefined,
+          'retrieval.embed_ms': embedMs,
+          'retrieval.search_ms': searchMs,
+          ...(captureText && typeof input.query === 'string' && { 'gen_ai.retrieval.query.text': clip(input.query) }),
+        },
+        parent,
+      )
+      // The times are the tool span's, unless the tool says how long it took.
+      span.start = parent.start
+      const took = (embedMs ?? 0) + (searchMs ?? 0)
+      close(span)
+      span.end = embedMs !== undefined || searchMs !== undefined ? span.start + took : (parent.end ?? span.start)
     }
 
     const root = open('turn', KIND_INTERNAL, {
@@ -240,6 +281,10 @@ export function makeObserver(options: ObserveOptions = {}): Observer {
           const span = open('list_tools', KIND_CLIENT, {}, root)
           try {
             const specs = await inner.list()
+            for (const spec of specs) {
+              if (spec.kind === 'retrieval') retrievalTools.add(spec.name)
+              else retrievalTools.delete(spec.name)
+            }
             close(span, { 'agent.tools_offered': specs.length })
             return specs
           } catch (error) {
@@ -271,6 +316,13 @@ export function makeObserver(options: ObserveOptions = {}): Observer {
               },
               result.ok ? null : result.code,
             )
+            if (retrievalTools.has(name)) {
+              try {
+                traceRetrieval(span, name, input, result)
+              } catch {
+                // Tracing must never break a turn.
+              }
+            }
             return result
           } catch (error) {
             close(span, { 'error.type': errorName(error) }, errorName(error))
@@ -403,6 +455,36 @@ function rejectedSpans(answer: string): number {
 /** Only the error's kind, never its message: a message may hold a request or an address. */
 function errorName(error: unknown): string {
   return error instanceof Error ? error.name : 'error'
+}
+
+interface Retrieval {
+  covered: boolean
+  results: { id: string; score: number }[]
+  store?: unknown
+  model?: unknown
+  timing?: { embedMs?: unknown; searchMs?: unknown }
+}
+
+/** A tool's data, if it is of the retrieval shape: a boolean `covered` and results with an id and a score. */
+function retrievalOf(data: unknown): Retrieval | null {
+  if (typeof data !== 'object' || data === null) return null
+  const { covered, results, timing } = data as Record<string, unknown>
+  if (typeof covered !== 'boolean' || !Array.isArray(results)) return null
+  for (const item of results) {
+    if (typeof item !== 'object' || item === null) return null
+    const { id, score } = item as Record<string, unknown>
+    if (typeof id !== 'string' || typeof score !== 'number' || !Number.isFinite(score)) return null
+  }
+  return {
+    ...(data as object),
+    covered,
+    results,
+    timing: typeof timing === 'object' && timing !== null ? timing : undefined,
+  } as Retrieval
+}
+
+function numberOf(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
 function clip(text: string): string {
