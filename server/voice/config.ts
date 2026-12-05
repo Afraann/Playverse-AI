@@ -110,8 +110,8 @@ const ALLOWED_KEYS: Record<Section, { base: string[]; byProvider: Record<string,
   },
 }
 
-/** The organisers' guide's option 1 voice model; used when the app's cannot run. */
-export const DEFAULT_LLM = { provider: 'inference', config: { model: 'openai/gpt-5.4-mini', temperature: 0.4 } }
+/** The voice model used when the app's cannot run: Claude Haiku 4.5 on HeyKoala's Amazon Bedrock. */
+export const DEFAULT_LLM = { provider: 'bedrock', config: { model: 'global.anthropic.claude-haiku-4-5-20251001-v1:0', temperature: 0.4 } }
 const DEFAULTS: Record<Section, { provider: string; config: Record<string, unknown> }> = {
   stt: DEFAULT_STT,
   llm: DEFAULT_LLM,
