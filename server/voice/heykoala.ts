@@ -16,6 +16,8 @@ export class VoiceError extends Error {
 }
 
 const TIMEOUT_MS = 10000
+// K0: /webCall took up to 8 s and once over 10 s, so starting a call gets longer.
+const START_TIMEOUT_MS = 20000
 
 async function send(
   access: HeyKoalaAccess,
@@ -52,7 +54,7 @@ export async function startWebCall(
   participant: { name: string; identity: string },
   webhookUrl: string,
   metadata: Record<string, unknown>,
-  timeoutMs = TIMEOUT_MS,
+  timeoutMs = START_TIMEOUT_MS,
 ): Promise<{ token: string; roomName: string }> {
   const body = await send(access, '/webCall', {
     method: 'POST',
