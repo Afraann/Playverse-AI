@@ -49,12 +49,16 @@ export const CONFIRM_ACTION: ToolSpec = {
 
 /** The tools the voice model is given for a call (ARCH 6), from the app's listed tools and the brain. */
 export function chooseTools(brain: Brain, listed: ToolSpec[], directTools: string[]): ToolSpec[] {
-  const reads = listed.filter((spec) => spec.risk === 'read')
-  const actions = listed.filter((spec) => spec.risk === 'confirm')
+  const always = listed.filter((spec) => spec.always === true)
+  const rest = listed.filter((spec) => spec.always !== true)
+  const reads = rest.filter((spec) => spec.risk === 'read')
+  const actions = rest.filter((spec) => spec.risk === 'confirm')
   const own = [...(actions.length > 0 ? [CONFIRM_ACTION] : []), ...(brain === 'direct' ? [] : [ASK_PIXEL])]
-  if (brain === 'direct') return [...listed, ...own]
-  if (brain === 'hybrid') return [...reads.filter((spec) => directTools.includes(spec.name)), ...actions, ...own]
-  return [...actions, ...own]
+  if (brain === 'direct') return [...rest, ...always, ...own]
+  if (brain === 'hybrid') {
+    return [...reads.filter((spec) => directTools.includes(spec.name)), ...actions, ...always, ...own]
+  }
+  return [...actions, ...always, ...own]
 }
 
 const PARAMETER_TYPES = ['string', 'number', 'integer', 'boolean']

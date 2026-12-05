@@ -140,7 +140,7 @@ async function confirmAction(session: Session, input: Record<string, unknown>): 
 
 /** The session's tool client as the deep brain sees it: the app's read tools, and nothing else. */
 function readOnly(session: Session): ToolClient {
-  const reads = session.listed.filter((spec) => spec.risk === 'read')
+  const reads = session.listed.filter((spec) => spec.risk === 'read' && spec.always !== true)
   return {
     list: () => Promise.resolve(reads),
     call(name, input) {

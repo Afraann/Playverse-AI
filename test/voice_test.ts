@@ -286,6 +286,33 @@ Deno.test('the three brains get the tool lists of ARCH 6', async () => {
   assert.deepEqual(chooseTools('hybrid', reads, ['get_floor']).map((s) => s.name), ['get_floor', 'ask_pixel'])
 })
 
+Deno.test('an always tool is in every brain once, and HeyKoala is not sent the field', () => {
+  const flag: ToolSpec = {
+    name: 'flag_thing',
+    description: 'Flag something',
+    input: { type: 'object', properties: { note: { type: 'string', description: 'why' } }, required: ['note'] },
+    risk: 'read',
+    always: true,
+    label: 'Flagging…',
+  }
+  const listed = [...SPECS, flag]
+  for (const brain of ['direct', 'hybrid', 'delegate'] as const) {
+    const given = chooseTools(brain, listed, ['get_floor']).map((s) => s.name)
+    assert.equal(given.filter((n) => n === 'flag_thing').length, 1, brain)
+  }
+  // Not in directTools, still given in hybrid.
+  assert.ok(chooseTools('hybrid', listed, []).some((s) => s.name === 'flag_thing'))
+  const session = {
+    callId: 'c',
+    request: { voice: { system: 's', firstMessage: 'f', llm: { provider: 'p', config: {} } } },
+    specs: [flag],
+    toolSecret: 't',
+    eventSecret: 'e',
+  } as unknown as Session
+  const [tool] = buildConfig(session, PUBLIC_URL).tools as Record<string, unknown>[]
+  assert.equal('always' in tool, false)
+})
+
 Deno.test('a parameter\'s enum reaches HeyKoala; a parameter without one has no enum key', () => {
   const spec: ToolSpec = {
     name: 'set_lights',
