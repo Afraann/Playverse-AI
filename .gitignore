@@ -1,0 +1,6 @@
+.env*
+notes.md
+blueprint.md
+build-plan.md
+node_modules/
+dist/

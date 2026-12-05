@@ -1,0 +1,7 @@
+{
+  "tasks": {
+    "dev": "deno run --env-file=.env.local --allow-net --allow-env --watch server/main.ts",
+    "test": "deno test --allow-net --allow-env",
+    "check": "deno check server/**/*.ts && deno lint server test"
+  }
+}
