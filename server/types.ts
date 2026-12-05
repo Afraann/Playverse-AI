@@ -10,6 +10,7 @@ export interface ToolCall {
 
 /** What an action tool returns instead of acting: the card the person confirms. */
 export interface Proposal {
+  id: string // made by the app; the app runs exactly this proposal on confirm
   action: string // the app's own name for the action, e.g. 'pause_session'
   args: Record<string, unknown> // exactly what the app will run after the tap
   summary: string // the card's sentence, e.g. 'Pause PC 12 (Ravi, 1 h 20 m played)?'
@@ -82,6 +83,58 @@ export type AgentEvent =
       toolNames: string[]
     }
   | { type: 'error'; code: ErrorCode }
+
+export interface ModelChoice {
+  provider: string
+  config: Record<string, unknown> // HeyKoala's own shape
+}
+
+export type Brain = 'direct' | 'delegate' | 'hybrid'
+
+export interface VoiceSettings {
+  brain: Brain
+  directTools: string[] // hybrid only
+  llm: ModelChoice
+  stt?: ModelChoice
+  tts?: ModelChoice
+  system: string // the app's prompt for the voice model
+  firstMessage: string
+  thinkingSound: boolean
+  backgroundSound: boolean
+  maxCallSeconds: number
+  maxSilenceSeconds: number
+  inactivitySeconds?: number
+  inactivityMessage?: string
+  recordingDisclosure?: boolean // phone only
+  extra?: Record<string, unknown> // merged into HeyKoala's config last
+}
+
+export interface VoiceSession {
+  voice: VoiceSettings
+  tools: { url: string; token: string } // the app's tool server and the call token
+  deep?: { provider: ProviderConfig; system: string; limits?: Partial<TurnLimits> } // required unless brain is 'direct'
+  events?: { url: string; token: string } // where the call's end is reported
+  limits?: { toolCalls?: number } // per call; default 40
+}
+
+export interface VoiceStartRequest extends VoiceSession {
+  callId: string // made by the app: 32 hex characters
+  heykoala: { baseUrl: string; apiKey: string }
+  participant: { name: string; identity: string }
+}
+
+export interface VoiceStartResult {
+  token: string
+  roomName: string
+  callId: string
+}
+
+/** What the gateway answers HeyKoala's tool calls with. Always HTTP 200. */
+export type VoiceToolAnswer =
+  | { ok: true; data: unknown }
+  | { ok: true; say: string } // ask_pixel, confirm_action
+  | { ok: true; awaiting: 'yes_or_no' | 'tap'; say: string } // an action was proposed
+  | { ok: false; code: string; say: string } // say = what Pixel should tell the person
 
 /** The answer to POST /v1/test. */
 export type TestResult = { ok: true; servedBy: string | null; ms: number } | { ok: false; code: string; detail?: string }

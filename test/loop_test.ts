@@ -33,6 +33,7 @@ const PAUSE: ToolSpec = {
 const SPECS = [FLOOR, BOOKINGS, PAUSE]
 
 const proposalFor = (pc: number): Proposal => ({
+  id: `p${pc}`,
   action: 'pause_session',
   args: { pc },
   summary: `Pause PC ${pc}?`,

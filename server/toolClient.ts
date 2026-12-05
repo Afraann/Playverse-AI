@@ -8,8 +8,14 @@ export interface ToolClient {
   call(name: string, input: Record<string, unknown>): Promise<ToolResult>
 }
 
+/** The client the voice gateway uses: the loop's client, plus confirming a proposal. */
+export interface ConfirmingToolClient extends ToolClient {
+  /** Runs (ok) or declines (not ok) the proposal with this id. */
+  confirm(proposalId: string, ok: boolean): Promise<ToolResult>
+}
+
 const NAME = /^[a-z_]{1,40}$/
-const TIMEOUT_MS = 8000
+const TIMEOUT_MS = 6000
 
 const noAnswer = (): ToolResult => ({ ok: false, code: 'tool_failed', message: 'The tool did not answer', retryable: true })
 
@@ -36,7 +42,7 @@ export function toolClient(
   tools: { url: string; token: string },
   allowedOrigins: string[],
   options: { timeoutMs?: number } = {},
-): ToolClient {
+): ConfirmingToolClient {
   const origin = originOf(tools.url)
   if (!origin || !allowedOrigins.includes(origin)) throw new AgentError('bad_request', 'tool origin not allowed')
 
@@ -74,6 +80,20 @@ export function toolClient(
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ input }),
+        })
+        const result = await res.json()
+        return typeof result?.ok === 'boolean' ? (result as ToolResult) : noAnswer()
+      } catch {
+        return noAnswer()
+      }
+    },
+
+    async confirm(proposalId, ok) {
+      try {
+        const res = await send(`${base}/_confirm`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ proposalId, ok }),
         })
         const result = await res.json()
         return typeof result?.ok === 'boolean' ? (result as ToolResult) : noAnswer()

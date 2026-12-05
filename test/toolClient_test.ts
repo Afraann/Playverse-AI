@@ -126,7 +126,7 @@ Deno.test('call POSTs { input } to <url>/<name> with the bearer token and return
 Deno.test('call passes through a proposal and an app error, whatever the status', async () => {
   const proposal = {
     ok: true,
-    needsConfirmation: { action: 'pause_session', args: { pc: 12 }, summary: 'Pause PC 12?', spokenYes: true },
+    needsConfirmation: { id: 'p1', action: 'pause_session', args: { pc: 12 }, summary: 'Pause PC 12?', spokenYes: true },
   }
   const refused = { ok: false, code: 'forbidden', message: 'Managers only' }
   await withFetch(() => json(proposal), async () => {
@@ -184,4 +184,35 @@ Deno.test('the timeout path: a list that never answers throws tools_failed', asy
   await withFetch(hang, async () => {
     await assert.rejects(toolClient(TOOLS, ALLOWED, { timeoutMs: 20 }).list(), isToolsFailed)
   })
+})
+
+Deno.test('confirm posts { proposalId, ok } to <url>/_confirm with the bearer header', async () => {
+  const done = { ok: true, data: { done: true, message: 'Paused' } }
+  await withFetch(() => json(done), async (sent) => {
+    const out = await toolClient(TOOLS, ALLOWED).confirm('abc-123', true)
+    assert.deepEqual(out, done)
+    assert.equal(sent.length, 1)
+    assert.equal(sent[0].url, `${URL_}/_confirm`)
+    assert.equal(sent[0].init.method, 'POST')
+    assert.equal(sent[0].headers.get('Authorization'), `Bearer ${TOKEN}`)
+    assert.deepEqual(JSON.parse(String(sent[0].init.body)), { proposalId: 'abc-123', ok: true })
+    const declined = await toolClient(TOOLS, ALLOWED).confirm('abc-123', false)
+    assert.equal(declined.ok, true)
+    assert.deepEqual(JSON.parse(String(sent[1].init.body)), { proposalId: 'abc-123', ok: false })
+  })
+})
+
+Deno.test('confirm: a non-JSON answer becomes tool_failed', async () => {
+  await withFetch(() => new Response('<html>oops</html>', { status: 502 }), async () => {
+    assert.deepEqual(await toolClient(TOOLS, ALLOWED).confirm('abc', true), NO_ANSWER)
+  })
+})
+
+Deno.test('confirm: a tool server that never answers becomes tool_failed', async () => {
+  await withFetch(
+    (init) => new Promise<Response>((_, reject) => init.signal?.addEventListener('abort', () => reject(new Error('t')))),
+    async () => {
+      assert.deepEqual(await toolClient(TOOLS, ALLOWED, { timeoutMs: 20 }).confirm('abc', true), NO_ANSWER)
+    },
+  )
 })

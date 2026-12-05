@@ -224,7 +224,7 @@ Deno.test('a tool that refuses, and one that asks for a confirmation', async () 
   assert.equal(attribute(tool, 'error.type'), 'not_found')
   assert.equal(refused.sent[0].body.includes('NO-SUCH-STATION'), false)
 
-  const proposal = { action: 'pause_session', args: {}, summary: 'Pause PC 3?', spokenYes: true }
+  const proposal = { id: 'p1', action: 'pause_session', args: {}, summary: 'Pause PC 3?', spokenYes: true }
   const asked = await oneTurn({ result: { ok: true, needsConfirmation: proposal } })
   assert.equal(attribute(spansOf(asked.sent[0])[3], 'agent.tool.needs_confirmation'), true)
 })
