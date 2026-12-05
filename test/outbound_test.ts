@@ -250,7 +250,7 @@ Deno.test('the poller takes due calls, places them, reports each result', async 
     await r.server.pollOutbound()
     assert.equal(r.queue[0].headers.get('Authorization'), `Bearer ${TOKEN}`)
     assert.deepEqual(JSON.parse(r.queue[0].body), { action: 'due' })
-    const results = r.queue.slice(1).map((q) => JSON.parse(q.body))
+    const results = r.queue.slice(1).map((q) => JSON.parse(q.body)).filter((q) => q.action === 'result')
     assert.equal(results.length, 2) // the third has no valid id: nothing to report
     assert.deepEqual(results[0], { action: 'result', callId: jobs[0].callId, ok: true, roomName: 'call-room-1' })
     assert.equal(results[1].callId, (jobs[1] as { callId: string }).callId)
@@ -264,7 +264,7 @@ Deno.test('the poller caps a round at three jobs, and does nothing without its e
   const many = Array.from({ length: 5 }, () => ({ callId: newId() }))
   await rig(async (r) => {
     await r.server.pollOutbound()
-    assert.equal(r.queue.length, 1 + 3)
+    assert.equal(r.queue.length, 1 + 3 + 1) // due, three results, then the transcripts ask
   }, { env: { VOICE_OUTBOUND_URL: QUEUE }, due: many })
   await rig(async (r) => {
     await r.server.pollOutbound()

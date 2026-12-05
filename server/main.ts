@@ -8,7 +8,8 @@
 // 0.0.0.0 to be reached from Docker; the token check stays), PUBLIC_URL (the tunnel's https address; without it
 // /v1/voice/start answers 503 not_set_up), VOICE_LINE_URL and VOICE_LINE_SECRET (the phone line; unset, the
 // line route answers 404), VOICE_OUTBOUND_URL (the app's queue of calls to place: polled every 15 s with the agent
-// token; unset, no polling), ZESPAN_* (server/observe.ts; no key, no tracing).
+// token, and in the same round for finished calls' transcripts, fetched from HeyKoala and handed to the app, never
+// logged; unset, no polling), ZESPAN_* (server/observe.ts; no key, no tracing).
 //
 // Outbound calls (one message to one person): POST /v1/voice/outbound (agent token; places one job now),
 // POST /v1/voice/outbound/config/:secret and POST /v1/voice/outbound-events/:secret (HeyKoala; each checked by its own
@@ -31,7 +32,7 @@ import type {
   VoiceStartResult,
 } from './types.ts'
 import { buildConfig, chooseTools } from './voice/config.ts'
-import { configureInbound, INBOUND_PROVIDERS, listProviders, placeCall, removeInbound, startWebCall, VoiceError } from './voice/heykoala.ts'
+import { configureInbound, fetchTranscript, INBOUND_PROVIDERS, listProviders, placeCall, removeInbound, startWebCall, VoiceError } from './voice/heykoala.ts'
 import { OutboundStore, jobCallId, parseOutboundJob } from './voice/outbound.ts'
 import { type Session, SessionStore, safeEqual } from './voice/sessions.ts'
 import { handleTool } from './voice/tools.ts'
@@ -595,10 +596,58 @@ export function makeServer(options: ServerOptions): Server {
     return await res.json()
   }
 
+  /** One call's transcript: fetched from HeyKoala and handed to the app. Logs the call id, saved or not_ready, the time. */
+  async function handTranscript(raw: unknown): Promise<void> {
+    if (!isRecord(raw) || typeof raw.callId !== 'string' || !/^[0-9a-f]{32}$/.test(raw.callId)) return
+    const callId = raw.callId
+    const started = performance.now()
+    let text: string | null = null
+    const hk = isRecord(raw.heykoala) ? raw.heykoala : null
+    const room = raw.roomName
+    if (
+      hk && typeof hk.baseUrl === 'string' && hk.baseUrl.startsWith('https://') && isText(hk.apiKey) &&
+      typeof room === 'string' && /^[\w.:+-]{1,200}$/.test(room)
+    ) {
+      try {
+        text = await fetchTranscript({ baseUrl: hk.baseUrl, apiKey: hk.apiKey }, room)
+      } catch {
+        text = null
+      }
+    }
+    try {
+      await askQueue({ action: 'transcript', callId, text })
+    } catch { /* the app asks again later */ }
+    logVoice({ event: 'transcript', call: callId, outcome: text === null ? 'not_ready' : 'saved', ms: Math.round(performance.now() - started) })
+  }
+
+  async function pollTranscripts(): Promise<void> {
+    let calls: unknown[] = []
+    try {
+      const answer = await askQueue({ action: 'transcripts' })
+      if (isRecord(answer) && Array.isArray(answer.calls)) calls = answer.calls.slice(0, 5)
+    } catch {
+      return
+    }
+    for (const raw of calls) await handTranscript(raw)
+  }
+
   async function pollOutbound(): Promise<void> {
     if (!outboundUrl || !token || polling) return
     polling = true
     try {
+      try {
+        await pollCalls()
+      } catch { /* the transcripts step does not depend on it */ }
+      try {
+        await pollTranscripts()
+      } catch { /* nor the calls step on this */ }
+    } finally {
+      polling = false
+    }
+  }
+
+  async function pollCalls(): Promise<void> {
+    {
       let due: unknown[] = []
       try {
         const answer = await askQueue({ action: 'due' })
@@ -625,8 +674,6 @@ export function makeServer(options: ServerOptions): Server {
           await askQueue(result)
         } catch { /* the app asks again when the call is still due */ }
       }
-    } finally {
-      polling = false
     }
   }
 

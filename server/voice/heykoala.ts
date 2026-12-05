@@ -192,6 +192,80 @@ export async function configureInbound(
   return { trunkId: body.sip_trunk_id, ruleId: body.dispatch_rule_id }
 }
 
+const TRANSCRIPT_LINK_TIMEOUT_MS = 15000
+export const TRANSCRIPT_MAX_CHARS = 200000
+
+/** Reads a body as text, stopping once `max` characters are held; the rest is never buffered. */
+async function readBounded(res: Response, max: number): Promise<string> {
+  if (!res.body) return ''
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let text = ''
+  try {
+    while (text.length < max) {
+      const { done, value } = await reader.read()
+      if (done) break
+      text += decoder.decode(value, { stream: true })
+    }
+  } finally {
+    await reader.cancel().catch(() => {})
+  }
+  return text.slice(0, max)
+}
+
+/**
+ * The words of a finished call: GET /recordings?room_name= gives a presigned https link to a text file, which is
+ * fetched (without the API key: it is a storage link, not HeyKoala's API) and its text kept, never the link.
+ * null: not ready (404, no link, a link that does not answer 200). Other refusals throw VoiceError.
+ */
+export async function fetchTranscript(access: HeyKoalaAccess, roomName: string): Promise<string | null> {
+  let res: Response
+  try {
+    res = await fetch(`${access.baseUrl.replace(/\/+$/, '')}/recordings?room_name=${encodeURIComponent(roomName)}`, {
+      method: 'GET',
+      redirect: 'error',
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+      headers: { 'X-API-Key': access.apiKey },
+    })
+  } catch {
+    throw new VoiceError(0)
+  }
+  if (res.status === 404) {
+    await res.body?.cancel().catch(() => {})
+    return null
+  }
+  if (res.status !== 200) throw await refusal(res, access.apiKey)
+  let link: unknown
+  try {
+    link = ((await res.json()) as Record<string, unknown> | null)?.transcript_url
+  } catch {
+    throw new VoiceError(0)
+  }
+  if (typeof link !== 'string' || !link) return null
+  let url: URL
+  try {
+    url = new URL(link)
+  } catch {
+    return null
+  }
+  if (url.protocol !== 'https:') return null
+  let file: Response
+  try {
+    file = await fetch(url, { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(TRANSCRIPT_LINK_TIMEOUT_MS) })
+  } catch {
+    return null
+  }
+  if (file.status !== 200) {
+    await file.body?.cancel().catch(() => {})
+    return null
+  }
+  try {
+    return await readBounded(file, TRANSCRIPT_MAX_CHARS)
+  } catch {
+    return null
+  }
+}
+
 const CALL_TIMEOUT_MS = 20000
 
 /**
