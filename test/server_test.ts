@@ -390,3 +390,121 @@ Deno.test('tracing: with a key, one trace per turn, with the session id and no t
     await zespan.close()
   }
 })
+
+// ---- a typed turn against the fake tools ----
+
+import { handler as fakeToolsHandler } from './fake-tools.ts'
+
+/** A scripted model: asks for a tool first, then answers once it has seen a tool result. */
+function scriptedModel(firstTool: { name: string; args: Record<string, unknown> }) {
+  return stub((_req, text) => {
+    const body = JSON.parse(text)
+    const sawTool = body.messages.some((m: { role: string }) => m.role === 'tool')
+    if (sawTool || body.messages.some((m: { content?: string }) => m.content === 'Done')) {
+      return answer({ content: 'All done.' })
+    }
+    return answer({
+      content: null,
+      tool_calls: [{
+        id: 'c1',
+        type: 'function',
+        function: { name: firstTool.name, arguments: JSON.stringify(firstTool.args) },
+      }],
+    })
+  })
+}
+
+async function withFakeTools(fn: (tools: { origin: string }) => Promise<void>) {
+  const server = Deno.serve({ hostname: '127.0.0.1', port: 0, onListen: () => {} }, fakeToolsHandler)
+  try {
+    await fn({ origin: `http://127.0.0.1:${server.addr.port}` })
+  } finally {
+    await server.shutdown()
+  }
+}
+
+const fakeToolsBody = (models: Stub, tools: { origin: string }, extra: Record<string, unknown> = {}) => ({
+  ...turnBody('scripted', models, tools as Stub),
+  tools: { url: `${tools.origin}/functions/v1/agent-tools`, token: 'chat-token-for-tests' },
+  ...extra,
+})
+
+Deno.test('a typed turn with both headers calls search_guide and ends answered, tool message in the history', async () => {
+  const zespan = zespanStub()
+  const models = scriptedModel({ name: 'search_guide', args: { query: 'how do I take a payment' } })
+  try {
+    await withFakeTools(async (tools) => {
+      const env = { ZESPAN_API_KEY: 'zespan-test-key', ZESPAN_BASE_URL: zespan.origin }
+      const { handler, observer } = setup(env, tools.origin)
+      const res = await handler(
+        post('/v1/turn', fakeToolsBody(models, tools), { 'X-Session-Id': 'conv-1', 'X-User-Id': 'user-9f2:a' }),
+      )
+      const events = await readFrames(res)
+      const done = events.find((e) => e.type === 'done')
+      assert.ok(done && done.type === 'done')
+      assert.equal(done.outcome, 'answered')
+      assert.deepEqual(done.toolNames, ['search_guide'])
+      const toolMessage = done.history.find((m) => m.role === 'tool')
+      assert.ok(toolMessage && toolMessage.role === 'tool' && toolMessage.name === 'search_guide')
+      await observer.flush()
+      assert.ok(zespan.requests[0].body.includes('user-9f2:a'))
+    })
+  } finally {
+    await models.close()
+    await zespan.close()
+  }
+})
+
+Deno.test('a typed action turn ends confirm; the confirmed turn after it ends answered', async () => {
+  const models = scriptedModel({ name: 'pause_session', args: { pc: 3 } })
+  try {
+    await withFakeTools(async (tools) => {
+      const { handler } = setup({}, tools.origin)
+      const first = await readFrames(await handler(post('/v1/turn', fakeToolsBody(models, tools))))
+      const confirm = first.find((e) => e.type === 'confirm')
+      const done = first.find((e) => e.type === 'done')
+      assert.ok(confirm && confirm.type === 'confirm')
+      assert.ok(done && done.type === 'done')
+      assert.equal(done.outcome, 'confirm')
+
+      const next = fakeToolsBody(models, tools, {
+        history: done.history,
+        input: { kind: 'confirmed', toolCallId: confirm.toolCallId, ok: true, message: 'Done' },
+      })
+      const second = await readFrames(await handler(post('/v1/turn', next)))
+      const end = second.find((e) => e.type === 'done')
+      assert.ok(end && end.type === 'done')
+      assert.equal(end.outcome, 'answered')
+    })
+  } finally {
+    await models.close()
+  }
+})
+
+Deno.test('a bad X-User-Id is ignored: the turn still answers and the id is not on the trace', async () => {
+  const zespan = zespanStub()
+  const models = scriptedModel({ name: 'search_guide', args: { query: 'start a timer' } })
+  try {
+    await withFakeTools(async (tools) => {
+      const env = { ZESPAN_API_KEY: 'zespan-test-key', ZESPAN_BASE_URL: zespan.origin }
+      const { handler, observer } = setup(env, tools.origin)
+      for (const bad of ['bad id!', 'x'.repeat(65)]) {
+        const events = await readFrames(
+          await handler(post('/v1/turn', fakeToolsBody(models, tools), { 'X-User-Id': bad })),
+        )
+        const done = events.find((e) => e.type === 'done')
+        assert.ok(done && done.type === 'done' && done.outcome === 'answered')
+      }
+      await observer.flush()
+      assert.equal(zespan.requests.length, 2)
+      for (const sent of zespan.requests) {
+        assert.ok(!sent.body.includes('bad id!'))
+        assert.ok(!sent.body.includes('xxxxxxxx'))
+        assert.ok(!sent.body.includes('user.id'))
+      }
+    })
+  } finally {
+    await models.close()
+    await zespan.close()
+  }
+})

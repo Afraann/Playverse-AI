@@ -2,12 +2,12 @@ import assert from 'node:assert/strict'
 import type { Proposal } from '../server/types.ts'
 import { handler } from './fake-tools.ts'
 
-const call = async (path: string, body?: unknown, method = 'POST') => {
+const call = async (path: string, body?: unknown, method = 'POST', token = 't') => {
   const res = await handler(
     new Request(`http://x${path}`, {
       method,
       headers: {
-        Authorization: 'Bearer t',
+        Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json',
       },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -75,4 +75,29 @@ Deno.test('fake tools: an unknown id is expired; every tool input is flat; lists
   }
   const res = await handler(new Request('http://x/', { method: 'GET' }))
   assert.equal(res.status, 401)
+})
+
+Deno.test('fake tools: search_guide lists as a retrieval tool and answers in the retrieval shape', async () => {
+  const plain = await call('/', undefined, 'GET')
+  assert.ok(!plain.tools.some((t: { name: string }) => t.name === 'search_guide'))
+  const listed = await call('/', undefined, 'GET', 'chat-token')
+  const spec = listed.tools.find((t: { name: string }) => t.name === 'search_guide')
+  assert.equal(spec.risk, 'read')
+  assert.equal(spec.kind, 'retrieval')
+  assert.deepEqual(spec.input.required, ['query'])
+
+  const found = await call('/search_guide', { input: { query: 'how do I take a payment' } })
+  assert.equal(found.ok, true)
+  assert.equal(found.data.covered, true)
+  assert.equal(found.data.store, 'guide')
+  assert.equal(found.data.model, 'fake-embed')
+  assert.equal(found.data.results.length, 3)
+  assert.equal(found.data.results[0].heading, 'Take a payment')
+  for (const key of ['id', 'source', 'heading', 'text', 'score']) assert.ok(key in found.data.results[0])
+  assert.equal(typeof found.data.timing.embedMs, 'number')
+  assert.equal(typeof found.data.timing.searchMs, 'number')
+
+  const none = await call('/search_guide', { input: { query: 'run payroll' } })
+  assert.equal(none.data.covered, false)
+  assert.deepEqual(none.data.results, [])
 })

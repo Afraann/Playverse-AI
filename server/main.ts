@@ -97,7 +97,9 @@ export function makeServer(options: ServerOptions): Server {
       if (!request) return failure('bad_request', 400)
       const sessionHeader = req.headers.get('X-Session-Id') ?? ''
       const sessionId = SESSION_ID.test(sessionHeader) ? sessionHeader : undefined
-      return turn(request, sessionId)
+      const userHeader = req.headers.get('X-User-Id') ?? ''
+      const userId = SESSION_ID.test(userHeader) ? userHeader : undefined
+      return turn(request, sessionId, userId)
     }
 
     if (req.method === 'POST' && pathname === '/v1/test') {
@@ -110,7 +112,7 @@ export function makeServer(options: ServerOptions): Server {
     return failure('not_found', 404)
   }
 
-  function turn(request: TurnRequest, sessionId: string | undefined): Response {
+  function turn(request: TurnRequest, sessionId: string | undefined, userId?: string): Response {
     // Both throw AgentError('bad_request'): a tool origin outside the allowlist, a provider kind not built.
     let provider, tools
     try {
@@ -122,7 +124,7 @@ export function makeServer(options: ServerOptions): Server {
     }
 
     const started = performance.now()
-    const trace = observer.turn({ provider: request.provider, inputKind: request.input.kind, sessionId })
+    const trace = observer.turn({ provider: request.provider, inputKind: request.input.kind, sessionId, userId })
     const events = runTurn(request, { provider: trace.provider(provider), tools: trace.tools(tools) })
     const encoder = new TextEncoder()
     let last: AgentEvent | null = null

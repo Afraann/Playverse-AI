@@ -5,7 +5,7 @@ import type { Proposal, ToolResult, ToolSpec } from '../server/types.ts'
 
 const none = { type: 'object', properties: {} }
 
-export const SPECS: ToolSpec[] = [
+export const SPECS: (ToolSpec & { kind?: 'retrieval' })[] = [
   {
     name: 'get_floor',
     description: 'The PCs and consoles and who is on them.',
@@ -52,7 +52,39 @@ export const SPECS: ToolSpec[] = [
     risk: 'confirm',
     label: 'Preparing the expense…',
   },
+  {
+    name: 'search_guide',
+    description: 'Search the guide of the made-up app for how to do something. Answer only from what it returns.',
+    input: {
+      type: 'object',
+      properties: { query: { type: 'string', minLength: 2, maxLength: 200 } },
+      required: ['query'],
+      additionalProperties: false,
+    },
+    risk: 'read',
+    kind: 'retrieval',
+    label: 'Looking in the guide…',
+  },
 ]
+
+const GUIDE = [
+  { id: 'timers.md#0@v1', source: 'Timers', heading: 'Start a timer', text: 'Open a table, then tap Start timer. The clock runs until you tap Stop.' },
+  { id: 'payments.md#0@v1', source: 'Payments', heading: 'Take a payment', text: 'Tap Pay on the table, pick cash or card, then tap Done.' },
+  { id: 'printing.md#0@v1', source: 'Printing', heading: 'Print a receipt', text: 'After a payment, tap Receipt and choose the printer.' },
+]
+
+function searchGuide(input: Record<string, unknown>): ToolResult {
+  const query = String(input.query ?? '').toLowerCase()
+  const base = { store: 'guide', model: 'fake-embed', timing: { embedMs: 12, searchMs: 3 } }
+  if (query.includes('payroll')) return { ok: true, data: { covered: false, results: [], ...base } }
+  const words = query.split(/\W+/).filter((w) => w.length > 2)
+  const results = GUIDE.map((section) => {
+    const hay = `${section.heading} ${section.text}`.toLowerCase()
+    const hits = words.filter((w) => hay.includes(w)).length
+    return { ...section, score: Math.min(0.95, 0.5 + 0.15 * hits) }
+  }).sort((a, b) => b.score - a.score)
+  return { ok: true, data: { covered: true, results, ...base } }
+}
 
 const FLOOR = {
   pcs: [
@@ -94,6 +126,8 @@ function runTool(name: string, input: Record<string, unknown>): ToolResult {
       return { ok: true, data: TODAY }
     case 'get_dues':
       return { ok: true, data: DUES }
+    case 'search_guide':
+      return searchGuide(input)
     case 'pause_session': {
       const pc = Number(input.pc)
       return propose({
@@ -172,7 +206,11 @@ export function handler(req: Request): Promise<Response> | Response {
     entry.tapped = true
     return reply({ ok: true, data: { tapped: true } })
   }
-  if (req.method === 'GET') return reply({ tools: SPECS })
+  if (req.method === 'GET') {
+    // Like the real tool server: only a chat token (one containing "chat") lists the guide search.
+    const token = req.headers.get('Authorization') ?? ''
+    return reply({ tools: token.includes('chat') ? SPECS : SPECS.filter((s) => s.kind !== 'retrieval') })
+  }
   if (req.method !== 'POST') {
     return reply(
       { ok: false, code: 'bad_request', message: 'GET or POST' },
