@@ -405,11 +405,11 @@ Deno.test('the request history is not changed', async () => {
 
 const user = (n: number): Message => ({ role: 'user', text: `u${n}` })
 
-Deno.test('trimHistory keeps the last 24 messages', () => {
-  const long = Array.from({ length: 30 }, (_, i) => user(i))
+Deno.test('trimHistory keeps the last 40 messages', () => {
+  const long = Array.from({ length: 50 }, (_, i) => user(i))
   const kept = trimHistory(long)
-  assert.equal(kept.length, 24)
-  assert.deepEqual(kept[0], user(6))
+  assert.equal(kept.length, 40)
+  assert.deepEqual(kept[0], user(10))
   assert.equal(trimHistory(long.slice(0, 5)).length, 5)
 })
 
@@ -420,53 +420,60 @@ const assistant3: Message = {
 }
 const tool = (id: string): Message => ({ role: 'tool', toolCallId: id, name: 'get_floor', result: { ok: true, data: 1 } })
 
-Deno.test('trimHistory never cuts between an assistant with toolCalls and its tool messages: it cuts further back', () => {
-  // Indexes: 0-19 users, 20 the assistant, 21-23 its tool messages, 24-25 users. 26 messages.
+const answer = (text: string): Message => ({ role: 'assistant', text })
+
+Deno.test('trimHistory keeps whole questions: never an answer without the tool results it was written from', () => {
+  // Indexes: 0-19 users, 20 a question, 21 the assistant, 22-24 its tool messages, 25 its answer, 26-27 users.
   const history: Message[] = [
     ...Array.from({ length: 20 }, (_, i) => user(i)),
+    user(50),
     assistant3,
     tool('a'),
     tool('b'),
     tool('c'),
+    answer('Pool 2 is free.'),
     user(100),
     user(101),
   ]
-  // A cut landing on any of the tool messages moves back to the assistant, keeping the group whole.
-  for (const max of [3, 4, 5]) {
-    const kept = trimHistory(history, max)
-    assert.equal(kept.length, 6, `max ${max}`)
-    assert.deepEqual(kept.slice(0, 4), [assistant3, tool('a'), tool('b'), tool('c')])
-  }
-  // A cut landing on the assistant itself, or before it, is a plain cut.
-  assert.equal(trimHistory(history, 6).length, 6)
-  assert.equal(trimHistory(history, 7).length, 7)
-  assert.equal(trimHistory(history, 2).length, 2)
-  for (let max = 1; max <= 26; max++) assert.notEqual(trimHistory(history, max)[0].role, 'tool')
+  // A cut inside the question (on its tool calls, results or answer) moves forward to the next question.
+  for (const max of [3, 4, 5, 6, 7]) assert.deepEqual(trimHistory(history, max), [user(100), user(101)], `max ${max}`)
+  // A cut on the question itself keeps it whole.
+  assert.deepEqual(trimHistory(history, 8)[0], user(50))
+  assert.equal(trimHistory(history, 8).length, 8)
+  for (let max = 1; max <= 28; max++) assert.equal(trimHistory(history, max)[0].role, 'user', `max ${max}`)
 })
 
-Deno.test('runTurn trims a long history before the model sees it, keeping a call group whole', async () => {
-  // 25 messages; the last 24 would start on the tool message at index 2, so the cut moves back to the assistant.
+Deno.test('trimHistory: a question longer than the limit is kept from its start', () => {
+  // The question being answered (a confirmed card: no new person's message) is longer than max.
+  const history: Message[] = [user(1), answer('a'), user(2), assistant3, tool('a'), tool('b'), tool('c')]
+  assert.deepEqual(trimHistory(history, 3), [user(2), assistant3, tool('a'), tool('b'), tool('c')])
+})
+
+Deno.test('runTurn trims a long history before the model sees it, in whole questions', async () => {
+  // 44 messages; the last 40 would start on a tool message at index 4, inside the first question, so the cut moves
+  // forward to the next question (index 6) and the first question goes whole.
   const history: Message[] = [
     user(0),
     assistant3,
     tool('a'),
     tool('b'),
     tool('c'),
-    ...Array.from({ length: 20 }, (_, i) => user(i + 1)),
+    answer('Pool 2 is free.'),
+    ...Array.from({ length: 38 }, (_, i) => user(i + 1)),
   ]
-  assert.equal(history.length, 25)
+  assert.equal(history.length, 44)
   const { provider, seen } = fakeProvider([{ text: 'ok' }])
   await collect(runTurn(request(history, say('next')), { provider, tools: fakeTools().tools }))
   const sent = seen[0].messages
-  assert.deepEqual(sent.slice(0, 4), [assistant3, tool('a'), tool('b'), tool('c')])
-  assert.equal(sent.length, 24 + 1)
+  assert.deepEqual(sent[0], user(1))
+  assert.equal(sent.length, 38 + 1)
 
-  // A plain long history: the model sees the last 24, then what was just said.
-  const plain = Array.from({ length: 30 }, (_, i) => user(i))
+  // A plain long history: the model sees the last 40, then what was just said.
+  const plain = Array.from({ length: 50 }, (_, i) => user(i))
   const second = fakeProvider([{ text: 'ok' }])
   await collect(runTurn(request(plain, say('next')), { provider: second.provider, tools: fakeTools().tools }))
-  assert.equal(second.seen[0].messages.length, 25)
-  assert.deepEqual(second.seen[0].messages[0], user(6))
+  assert.equal(second.seen[0].messages.length, 41)
+  assert.deepEqual(second.seen[0].messages[0], user(10))
 })
 
 // ---- the guard, the answer's check, the cost (GA5) ----

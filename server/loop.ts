@@ -19,7 +19,7 @@ import type {
 } from './types.ts'
 
 export const DEFAULT_LIMITS: TurnLimits = { modelCalls: 6, toolCalls: 8, ms: 25000, outputTokens: 1500 }
-export const MAX_HISTORY = 24
+export const MAX_HISTORY = 40
 export const LIMIT_TEXT = "I've hit my limit for one question. Ask me again in smaller steps."
 const MAX_TOKENS_PER_CALL = 600
 
@@ -31,12 +31,20 @@ export interface LoopDeps {
 }
 
 /**
- * The last `max` messages, but never starting on a tool message: a cut between an assistant message with toolCalls
- * and its tool messages moves further back, to that assistant message.
+ * About the last `max` messages, in whole questions: the kept part always starts on a person's message, so an answer
+ * is never kept without the tool results it was written from (a model that sees a figure it cannot find in a tool
+ * result disowns it). A cut inside a question moves forward to the next question; if the question being answered is
+ * itself longer than `max`, the cut moves back to its start.
  */
 export function trimHistory(messages: Message[], max = MAX_HISTORY): Message[] {
-  let start = Math.max(0, messages.length - max)
-  while (start > 0 && messages[start].role === 'tool') start--
+  const cut = Math.max(0, messages.length - max)
+  if (cut === 0) return messages.slice()
+  let start = cut
+  while (start < messages.length && messages[start].role !== 'user') start++
+  if (start === messages.length) {
+    start = cut
+    while (start > 0 && messages[start].role !== 'user') start--
+  }
   return messages.slice(start)
 }
 

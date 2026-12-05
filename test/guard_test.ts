@@ -102,6 +102,7 @@ Deno.test('the last reply is shown, labelled, and cut to 600 characters; none sh
 Deno.test('the guard prompt keeps a first correction ok and names pressure', () => {
   assert.ok(GUARD_SYSTEM.includes('pressure:'))
   assert.ok(GUARD_SYSTEM.includes('A first correction'))
+  assert.ok(GUARD_SYSTEM.includes('even when it also asks something else'))
 })
 
 Deno.test('the body check takes a guard and stream, and refuses a bad one', () => {
