@@ -32,6 +32,7 @@ export interface ToolSpec {
   description: string
   input: JsonSchema // JSON Schema of the input object
   risk: 'read' | 'confirm'
+  always?: boolean // given to the voice model in every brain, once, and never to the deep brain
   label: string // what Pixel shows while it runs, e.g. 'Checking the floor…'
   kind?: 'retrieval' // the tool searches a knowledge store; its result is traced as a retrieval
 }

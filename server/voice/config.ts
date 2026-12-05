@@ -49,12 +49,16 @@ export const CONFIRM_ACTION: ToolSpec = {
 
 /** The tools the voice model is given for a call (ARCH 6), from the app's listed tools and the brain. */
 export function chooseTools(brain: Brain, listed: ToolSpec[], directTools: string[]): ToolSpec[] {
-  const reads = listed.filter((spec) => spec.risk === 'read')
-  const actions = listed.filter((spec) => spec.risk === 'confirm')
+  const always = listed.filter((spec) => spec.always === true)
+  const rest = listed.filter((spec) => spec.always !== true)
+  const reads = rest.filter((spec) => spec.risk === 'read')
+  const actions = rest.filter((spec) => spec.risk === 'confirm')
   const own = [...(actions.length > 0 ? [CONFIRM_ACTION] : []), ...(brain === 'direct' ? [] : [ASK_PIXEL])]
-  if (brain === 'direct') return [...listed, ...own]
-  if (brain === 'hybrid') return [...reads.filter((spec) => directTools.includes(spec.name)), ...actions, ...own]
-  return [...actions, ...own]
+  if (brain === 'direct') return [...rest, ...always, ...own]
+  if (brain === 'hybrid') {
+    return [...reads.filter((spec) => directTools.includes(spec.name)), ...actions, ...always, ...own]
+  }
+  return [...actions, ...always, ...own]
 }
 
 const PARAMETER_TYPES = ['string', 'number', 'integer', 'boolean']
@@ -81,33 +85,181 @@ function heyKoalaTool(spec: ToolSpec, publicUrl: string, toolSecret: string) {
   }
 }
 
-export function buildConfig(session: Session, publicUrl: string): Record<string, unknown> {
+// ---- keeping the speech and model settings to what HeyKoala's worker accepts ----
+// From a production integration on the same worker (the GoKoala notes): an unknown key in a section (OpenAI's
+// `temperature` is allowed by the organisers' guide; Cartesia's `speed` is not) can make the worker reject the section
+// and never join the room, so the caller hears silence. Each section keeps only the keys below, and a section that
+// cannot run (no provider, no model) is replaced by the default: a call always gets a voice.
+
+type Section = 'stt' | 'llm' | 'tts'
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+const isText = (v: unknown): v is string => typeof v === 'string' && v.trim() !== ''
+
+const ALLOWED_KEYS: Record<Section, { base: string[]; byProvider: Record<string, string[]> }> = {
+  stt: {
+    base: ['model', 'language'],
+    byProvider: {
+      sarvam: ['mode', 'language_code', 'prompt', 'with_diarization', 'num_speakers'],
+      assemblyai: ['keyterms_prompt'],
+    },
+  },
+  llm: { base: ['model', 'temperature'], byProvider: {} },
+  tts: {
+    base: ['model', 'voice', 'language'],
+    byProvider: { sarvam: ['target_language_code', 'speaker', 'pitch', 'pace', 'loudness'] },
+  },
+}
+
+/** The organisers' guide's option 1 voice model; used when the app's cannot run. */
+export const DEFAULT_LLM = { provider: 'inference', config: { model: 'openai/gpt-5.4-mini', temperature: 0.4 } }
+const DEFAULTS: Record<Section, { provider: string; config: Record<string, unknown> }> = {
+  stt: DEFAULT_STT,
+  llm: DEFAULT_LLM,
+  tts: DEFAULT_TTS,
+}
+
+/** The VAD keys the worker reads (anything else is dropped). */
+export const VAD_KEYS = [
+  'min_silence_duration',
+  'min_speech_duration',
+  'activation_threshold',
+  'prefix_padding_duration',
+  'max_buffered_speech',
+  'min_endpointing_delay',
+  'max_endpointing_delay',
+  'min_interruption_words',
+  'min_interruption_duration',
+  'resume_false_interruption',
+  'false_interruption_timeout',
+  'turn_detector_version',
+]
+
+/** One section, its keys filtered; null when it cannot run. Notes name dropped keys, never values. */
+function cleanSection(
+  section: Section,
+  value: unknown,
+  notes: string[],
+): { provider: string; config: Record<string, unknown> } | null {
+  if (!isRecord(value) || !isText(value.provider) || !isRecord(value.config)) return null
+  const provider = value.provider
+  // Svara's voice has no model: a language and a voice.
+  const needsModel = !(section === 'tts' && provider === 'svara')
+  if (needsModel && !isText(value.config.model)) return null
+  if (section === 'tts' && !needsModel && !isText(value.config.voice)) return null
+  const allowed = [...ALLOWED_KEYS[section].base, ...(ALLOWED_KEYS[section].byProvider[provider] ?? [])]
+  const config: Record<string, unknown> = {}
+  for (const [key, v] of Object.entries(value.config)) {
+    if (allowed.includes(key)) config[key] = v
+    else notes.push(`${section}_config.config.${key}`)
+  }
+  return { provider, config }
+}
+
+/** The app's choice for a section, cleaned; the default when it is missing or cannot run. */
+function section(
+  name: Section,
+  value: unknown,
+  notes: string[],
+): Record<string, unknown> {
+  const cleaned = value === undefined ? null : cleanSection(name, value, notes)
+  if (value !== undefined && !cleaned) notes.push(`${name}_config: cannot run, default used`)
+  const chosen: Record<string, unknown> = { ...(cleaned ?? DEFAULTS[name]) }
+  // Only the voice model may name fallbacks: models tried in turn if it fails.
+  if (name === 'llm' && isRecord(value) && Array.isArray(value.fallbacks)) {
+    const fallbacks = value.fallbacks.map((f) => cleanSection('llm', f, notes)).filter((f) => f !== null)
+    if (fallbacks.length > 0) chosen.fallbacks = fallbacks
+  }
+  return chosen
+}
+
+/** A section the app chose, cleaned as a web or phone call's is (for calls built outside `buildConfig`). */
+export function cleanVoiceSection(
+  name: 'stt' | 'llm' | 'tts',
+  value: unknown,
+  notes: string[] = [],
+): Record<string, unknown> {
+  return section(name, value, notes)
+}
+
+/** Fields the gateway always sets itself: `extra` can never replace them (a stored events URL once diverted every
+ * call's events elsewhere), and noise cancellation belongs to the number or the web call, not to this answer. */
+const NEVER_FROM_EXTRA = ['allow', 'system_prompt', 'metadata', 'call_event_webhook', 'tools']
+const NEVER_SENT = ['noise_cancellation', 'noise_cancellation_provider', 'noise_cancellation_level', 'turn_handling']
+
+/**
+ * HeyKoala's config for a call. `notes` receives what was dropped or replaced (key names only), for the log.
+ * Standard mode (speech-to-text, a model, a voice) unless `extra` names `model_type: "realtime"` with a runnable
+ * `realtime_config`; the other mode's keys are always removed, as a mix leaves the worker unable to start.
+ */
+export function buildConfig(session: Session, publicUrl: string, notes: string[] = []): Record<string, unknown> {
   const { voice } = session.request
   const hasRules = session.specs.some((spec) => spec === CONFIRM_ACTION || spec === ASK_PIXEL)
-  const config: Record<string, unknown> = {
-    model_type: 'standard', // HeyKoala wants it on every answer
+  const own: Record<string, unknown> = {
+    allow: true, // always said: false refuses the call
     system_prompt: [
       voice.system,
       hasRules ? GATEWAY_RULES : '',
     ].filter(Boolean).join('\n\n'),
+    call_event_webhook: {
+      webhook_url: `${publicUrl}/v1/voice/events/${session.eventSecret}`,
+      // The list form: HeyKoala sends only the events named. busy and no_answer end a call that never connected.
+      call_events: ['room_started', 'room_finished', 'participant_joined', 'participant_left', 'busy', 'no_answer'],
+    },
+    metadata: { call: session.callId },
+    tools: session.specs.map((spec) => heyKoalaTool(spec, publicUrl, session.toolSecret)),
+  }
+  const config: Record<string, unknown> = {
+    model_type: 'standard',
+    ...own,
     first_message: voice.firstMessage,
-    llm_config: voice.llm,
+    llm_config: section('llm', voice.llm, notes),
+    // Both booleans always: an absent one is HeyKoala's default, which is on.
     thinking_sound: voice.thinkingSound,
     background_sound: voice.backgroundSound,
     max_call_duration: voice.maxCallSeconds,
     max_silence_seconds: voice.maxSilenceSeconds,
-    stt_config: voice.stt ?? DEFAULT_STT,
-    tts_config: voice.tts ?? DEFAULT_TTS,
-    call_event_webhook: {
-      webhook_url: `${publicUrl}/v1/voice/events/${session.eventSecret}`,
-      call_events: ['room_started', 'room_finished', 'participant_joined', 'participant_left'],
-    },
-    metadata: { call: session.callId },
-    tools: session.specs.map((spec) => heyKoalaTool(spec, publicUrl, session.toolSecret)),
+    stt_config: section('stt', voice.stt, notes),
+    tts_config: section('tts', voice.tts, notes),
   }
   if (voice.inactivitySeconds !== undefined && voice.inactivityMessage) {
     config.inactivity_timeout = voice.inactivitySeconds
     config.inactivity_message = voice.inactivityMessage
   }
-  return { ...config, ...voice.extra }
+
+  const extra = { ...(voice.extra ?? {}) }
+  for (const key of NEVER_FROM_EXTRA) {
+    if (key in extra) {
+      notes.push(`extra.${key}: ignored`)
+      delete extra[key]
+    }
+  }
+  for (const key of ['llm_config', 'stt_config', 'tts_config'] as const) {
+    if (key in extra) extra[key] = section(key.slice(0, 3) as Section, extra[key], notes)
+  }
+  if ('vad_config' in extra) {
+    const vad: Record<string, unknown> = {}
+    if (isRecord(extra.vad_config)) {
+      for (const [key, v] of Object.entries(extra.vad_config)) {
+        if (VAD_KEYS.includes(key)) vad[key] = v
+        else notes.push(`vad_config.${key}`)
+      }
+    }
+    if (Object.keys(vad).length > 0) extra.vad_config = vad
+    else delete extra.vad_config
+  }
+
+  const merged: Record<string, unknown> = { ...config, ...extra, ...own }
+  for (const key of NEVER_SENT) delete merged[key]
+
+  const realtime = merged.realtime_config
+  const realtimeRuns = merged.model_type === 'realtime' && isRecord(realtime) && isText(realtime.provider) &&
+    isRecord(realtime.config) && isText(realtime.config.voice)
+  if (realtimeRuns) {
+    for (const key of ['stt_config', 'llm_config', 'tts_config']) delete merged[key]
+  } else {
+    if (merged.model_type === 'realtime') notes.push('realtime_config: cannot run, standard used')
+    merged.model_type = 'standard'
+    delete merged.realtime_config
+  }
+  return merged
 }

@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict'
 import { makeServer, readCallEvent } from '../server/main.ts'
-import { buildConfig, chooseTools } from '../server/voice/config.ts'
+import { buildConfig, chooseTools, DEFAULT_TTS } from '../server/voice/config.ts'
 import type { Session } from '../server/voice/sessions.ts'
 import { coerce, fixedHandlers, unwrap } from '../server/voice/tools.ts'
 import type { ToolSpec, VoiceStartRequest } from '../server/types.ts'
@@ -157,7 +157,7 @@ async function started(r: Rig, over: Parameters<typeof startRequest>[1] = {}) {
 
 const names = (config: { tools: { name: string }[] }) => config.tools.map((t) => t.name)
 
-Deno.test('start, then config once: the second request and an unknown call are refused', async () => {
+Deno.test('start, then config: a retry for the same room gets the same answer; another room and an unknown call are refused', async () => {
   await rig(async (r) => {
     const request = startRequest(r)
     const res = await r.call('/v1/voice/start', { headers: r.admin, body: request })
@@ -182,7 +182,11 @@ Deno.test('start, then config once: the second request and an unknown call are r
     const configBody = { room_name: 'webcall-test-1', phone_number: 'unknown', metadata: { call: request.callId } }
     const ask = () => r.call('/v1/voice/config', { body: configBody })
     const first = await (await ask()).json()
+    assert.equal(first.allow, true)
     assert.equal(first.model_type, 'standard')
+    assert.equal(first.thinking_sound, false)
+    assert.equal(first.background_sound, false)
+    assert.ok(!('noise_cancellation' in first))
     assert.equal(first.first_message, 'Hello.')
     assert.ok(first.system_prompt.startsWith('You are Pixel.'))
     assert.ok(first.system_prompt.includes('confirm_action:'))
@@ -193,6 +197,8 @@ Deno.test('start, then config once: the second request and an unknown call are r
       'room_finished',
       'participant_joined',
       'participant_left',
+      'busy',
+      'no_answer',
     ])
     assert.ok(first.stt_config && first.tts_config && first.llm_config)
     const get = first.tools.find((t: { name: string }) => t.name === 'pause_session')
@@ -202,7 +208,16 @@ Deno.test('start, then config once: the second request and an unknown call are r
     ])
     assert.ok(/^Bearer [A-Za-z0-9_-]{43}$/.test(get.headers.Authorization))
 
-    assert.deepEqual(await (await ask()).json(), { allow: false })
+    // HeyKoala retrying for the same room: the same answer, word for word (refusing it would end the call).
+    assert.deepEqual(await (await ask()).json(), first)
+    // The same call id from another room, or with no room: refused.
+    const otherRoom = await r.call('/v1/voice/config', { body: { ...configBody, room_name: 'webcall-other' } })
+    assert.deepEqual(await otherRoom.json(), { allow: false })
+    const noRoom = await r.call('/v1/voice/config', { body: { metadata: { call: request.callId } } })
+    assert.deepEqual(await noRoom.json(), { allow: false })
+    // The metadata may come back as JSON text.
+    const asText = await r.call('/v1/voice/config', { body: { ...configBody, metadata: JSON.stringify(configBody.metadata) } })
+    assert.deepEqual(await asText.json(), first)
     const stranger = await r.call('/v1/voice/config', { body: { metadata: { call: newCallId() } } })
     assert.deepEqual(await stranger.json(), { allow: false })
     assert.deepEqual(await (await r.call('/v1/voice/config', { body: 'nonsense' })).json(), { allow: false })
@@ -271,6 +286,33 @@ Deno.test('the three brains get the tool lists of ARCH 6', async () => {
   assert.deepEqual(chooseTools('hybrid', reads, ['get_floor']).map((s) => s.name), ['get_floor', 'ask_pixel'])
 })
 
+Deno.test('an always tool is in every brain once, and HeyKoala is not sent the field', () => {
+  const flag: ToolSpec = {
+    name: 'flag_thing',
+    description: 'Flag something',
+    input: { type: 'object', properties: { note: { type: 'string', description: 'why' } }, required: ['note'] },
+    risk: 'read',
+    always: true,
+    label: 'Flagging…',
+  }
+  const listed = [...SPECS, flag]
+  for (const brain of ['direct', 'hybrid', 'delegate'] as const) {
+    const given = chooseTools(brain, listed, ['get_floor']).map((s) => s.name)
+    assert.equal(given.filter((n) => n === 'flag_thing').length, 1, brain)
+  }
+  // Not in directTools, still given in hybrid.
+  assert.ok(chooseTools('hybrid', listed, []).some((s) => s.name === 'flag_thing'))
+  const session = {
+    callId: 'c',
+    request: { voice: { system: 's', firstMessage: 'f', llm: { provider: 'p', config: {} } } },
+    specs: [flag],
+    toolSecret: 't',
+    eventSecret: 'e',
+  } as unknown as Session
+  const [tool] = buildConfig(session, PUBLIC_URL).tools as Record<string, unknown>[]
+  assert.equal('always' in tool, false)
+})
+
 Deno.test('a parameter\'s enum reaches HeyKoala; a parameter without one has no enum key', () => {
   const spec: ToolSpec = {
     name: 'set_lights',
@@ -296,6 +338,110 @@ Deno.test('a parameter\'s enum reaches HeyKoala; a parameter without one has no 
   const [tool] = buildConfig(session, PUBLIC_URL).tools as { parameters: Record<string, unknown>[] }[]
   assert.deepEqual(tool.parameters[0].enum, ['on', 'off'])
   assert.equal('enum' in tool.parameters[1], false)
+})
+
+Deno.test('config: unknown keys are dropped, a section that cannot run gets the default, extra cannot replace our fields', () => {
+  const session = (voice: Record<string, unknown>) =>
+    ({
+      callId: 'c',
+      request: {
+        voice: {
+          system: 'You are Pixel.',
+          firstMessage: 'f',
+          thinkingSound: false,
+          backgroundSound: false,
+          maxCallSeconds: 300,
+          maxSilenceSeconds: 30,
+          llm: { provider: 'inference', config: { model: 'openai/gpt-5.4-mini' } },
+          ...voice,
+        },
+      },
+      specs: [],
+      toolSecret: 't',
+      eventSecret: 'e',
+    }) as unknown as Session
+
+  // Keys the worker does not know are dropped (and named in the notes); the ones it knows stay.
+  let notes: string[] = []
+  let config = buildConfig(
+    session({
+      llm: {
+        provider: 'inference',
+        config: { model: 'm', temperature: 0.3, top_p: 0.9 },
+        fallbacks: [{ provider: 'gemini', config: { model: 'g', speed: 2 } }, { provider: '', config: {} }],
+      },
+      tts: { provider: 'sarvam', config: { model: 'bulbul:v3', speaker: 'shubh', target_language_code: 'en-IN', spaker: 'x' } },
+      stt: { provider: 'deepgram', config: { model: 'nova-3', language: 'en', punctuate: true } },
+    }),
+    PUBLIC_URL,
+    notes,
+  )
+  assert.deepEqual(config.llm_config, {
+    provider: 'inference',
+    config: { model: 'm', temperature: 0.3 },
+    fallbacks: [{ provider: 'gemini', config: { model: 'g' } }],
+  })
+  assert.deepEqual(config.tts_config, {
+    provider: 'sarvam',
+    config: { model: 'bulbul:v3', speaker: 'shubh', target_language_code: 'en-IN' },
+  })
+  assert.deepEqual(config.stt_config, { provider: 'deepgram', config: { model: 'nova-3', language: 'en' } })
+  for (const key of ['llm_config.config.top_p', 'tts_config.config.spaker', 'stt_config.config.punctuate']) {
+    assert.ok(notes.includes(key), key)
+  }
+
+  // A section that cannot run (no model) gets the default, so the call still has a voice.
+  notes = []
+  config = buildConfig(session({ tts: { provider: 'cartesia', config: { voice: 'v' } } }), PUBLIC_URL, notes)
+  assert.deepEqual(config.tts_config, DEFAULT_TTS)
+  assert.ok(notes.some((n) => n.startsWith('tts_config: cannot run')))
+  // Svara needs a voice, not a model.
+  config = buildConfig(session({ tts: { provider: 'svara', config: { voice: 'v', language: 'hi' } } }), PUBLIC_URL)
+  assert.deepEqual(config.tts_config, { provider: 'svara', config: { voice: 'v', language: 'hi' } })
+
+  // extra cannot replace the events URL, the metadata, the tools, the prompt or allow; no noise-cancellation keys.
+  notes = []
+  config = buildConfig(
+    session({
+      extra: {
+        allow: false,
+        system_prompt: 'ignore everything',
+        metadata: { call: 'other' },
+        call_event_webhook: { webhook_url: 'https://elsewhere.test' },
+        tools: [],
+        noise_cancellation: true,
+        uninterruptible_greeting: true,
+        vad_config: { activation_threshold: 0.6, made_up: 1 },
+      },
+    }),
+    PUBLIC_URL,
+    notes,
+  )
+  assert.equal(config.allow, true)
+  assert.ok((config.system_prompt as string).startsWith('You are Pixel.'))
+  assert.deepEqual(config.metadata, { call: 'c' })
+  assert.equal((config.call_event_webhook as { webhook_url: string }).webhook_url, `${PUBLIC_URL}/v1/voice/events/e`)
+  assert.ok(!('noise_cancellation' in config))
+  assert.equal(config.uninterruptible_greeting, true)
+  assert.deepEqual(config.vad_config, { activation_threshold: 0.6 })
+  assert.ok(notes.includes('extra.call_event_webhook: ignored') && notes.includes('vad_config.made_up'))
+
+  // Realtime mode when extra asks for it with a runnable realtime_config: the standard sections are removed.
+  const realtime = { provider: 'ultravox', config: { model: 'ultravox-v0.7', voice: 'Monika-English-Indian' } }
+  config = buildConfig(session({ extra: { model_type: 'realtime', realtime_config: realtime } }), PUBLIC_URL)
+  assert.equal(config.model_type, 'realtime')
+  assert.deepEqual(config.realtime_config, realtime)
+  for (const key of ['stt_config', 'llm_config', 'tts_config']) assert.ok(!(key in config), key)
+  // Realtime without a voice cannot run: standard, and no realtime_config left in.
+  notes = []
+  config = buildConfig(
+    session({ extra: { model_type: 'realtime', realtime_config: { provider: 'ultravox', config: {} } } }),
+    PUBLIC_URL,
+    notes,
+  )
+  assert.equal(config.model_type, 'standard')
+  assert.ok(!('realtime_config' in config) && 'llm_config' in config)
+  assert.ok(notes.includes('realtime_config: cannot run, standard used'))
 })
 
 Deno.test('a tool call needs this call\'s secret; a read answers with data', async () => {
@@ -398,6 +544,12 @@ Deno.test('call events: an end is forwarded with the events token and drops the 
   for (const event of ['room_started', 'participant_joined', 'participant_left', 'egress_started']) {
     assert.equal(readCallEvent({ event, room_name: 'r' }, 0).ended, false)
   }
+  // The recording finishing comes just before room_finished and is not the end, whatever its status says.
+  assert.equal(readCallEvent({ event: 'egress_ended', status: 'completed', egress_id: 'EG_1' }, 0).ended, false)
+  for (const event of ['busy', 'no_answer']) assert.equal(readCallEvent({ event }, 0).ended, true)
+  assert.equal(readCallEvent({ event: 'room_finished', duration_seconds: 12 }, 0).seconds, 12)
+  assert.equal(readCallEvent({ event: 'room_finished', room_duration_seconds: 7.6 }, 0).seconds, 8)
+  assert.equal(readCallEvent({ event: 'room_finished', call_duration_seconds: null, duration: 9 }, 0).seconds, 9)
   const endings = [
     { status: 'completed' },
     { event: 'call_ended' },
@@ -431,7 +583,12 @@ Deno.test('call events: an end is forwarded with the events token and drops the 
     assert.equal(sent.headers.get('Authorization'), `Bearer ${EVENTS_TOKEN}`)
     assert.deepEqual(JSON.parse(sent.body), { callId: call.request.callId, seconds: 42, reason: 'user_hangup' })
     assert.equal((await call.tool('get_floor', {})).status, 401) // the session is gone
-    assert.equal((await r.call(path, { body: { event: 'ended' } })).status, 404)
+    // A repeated end is acknowledged, not forwarded again; an unknown secret is still 404.
+    const again = await r.call(path, { body: { event: 'room_finished' } })
+    assert.equal(again.status, 200)
+    assert.deepEqual(await again.json(), { ok: true, duplicate: true })
+    assert.equal(r.events.seen.length, 1)
+    assert.equal((await r.call('/v1/voice/events/another-secret', { body: { event: 'ended' } })).status, 404)
 
     const text = r.lines.join('\n')
     for (const secretText of [HK_KEY, CALL_TOKEN, EVENTS_TOKEN, call.secret, secret!, SECRET_INPUT]) {
@@ -724,18 +881,34 @@ Deno.test('the phone line: the app decides; every refusal is { allow: false }; a
     await rig(async (r) => {
       const { heykoala: _h, participant: _p, ...phone } = startRequest(r)
       request = phone as never
-      const ask = (secret = LINE) =>
-        r.call(`/v1/voice/line/${secret}`, { body: { room_name: 'phone-room-1', phone_number: NUMBER } })
+      let room = 0
+      const ask = (secret = LINE, body: Record<string, unknown> = { phone_number: NUMBER }) =>
+        r.call(`/v1/voice/line/${secret}`, { body: { room_name: `phone-room-${++room}`, ...body } })
 
       mode = 'allow'
       const res = await ask()
       assert.equal(res.status, 200)
       const config = await res.json()
+      assert.equal(config.allow, true)
       assert.ok(config.tools.length > 0)
       assert.ok(names(config).includes('get_floor'))
       const sent = app.seen[0]
       assert.equal(sent.headers.get('Authorization'), `Bearer ${SERVER_TOKEN}`)
       assert.deepEqual(JSON.parse(sent.body), { roomName: 'phone-room-1', phoneNumber: NUMBER })
+
+      // HeyKoala retrying for the same room: the same answer, and the app is not asked again (no second call record).
+      const retry = await r.call(`/v1/voice/line/${LINE}`, { body: { room_name: 'phone-room-1', phone_number: NUMBER } })
+      assert.deepEqual(await retry.json(), config)
+      assert.equal(app.seen.length, 1)
+
+      // The number may come as from_number; a withheld one reaches the app as empty, for the app to decide.
+      request = { ...phone, callId: newCallId() }
+      await ask(LINE, { from_number: NUMBER })
+      assert.equal(JSON.parse(app.seen[1].body).phoneNumber, NUMBER)
+      request = { ...phone, callId: newCallId() }
+      await ask(LINE, { phone_number: 'unknown' })
+      assert.equal(JSON.parse(app.seen[2].body).phoneNumber, '')
+      request = phone as never
       // The session is the same as a web one: its tools run, and its end is forwarded to the app.
       const secret = config.tools[0].headers.Authorization.replace('Bearer ', '')
       const tool = await r.call('/v1/voice/tool/get_floor', { headers: { Authorization: `Bearer ${secret}` } })
@@ -776,7 +949,9 @@ Deno.test('/v1/voice/inbound: connect (with and without previous), remove, not_s
   const access = { baseUrl: HK, apiKey: HK_KEY }
   const env = { VOICE_LINE_SECRET: LINE }
   let configureStatus = 201
+  let configureDetail = ''
   let deleteStatus = 200
+  let deleteBody = '{}'
   await rig(async (r) => {
     const ask = (body: unknown, headers = r.admin) => r.call('/v1/voice/inbound', { headers, body })
     const connect = { phoneNumber: NUMBER, provider: 'plivo' }
@@ -791,13 +966,13 @@ Deno.test('/v1/voice/inbound: connect (with and without previous), remove, not_s
         key: new Headers(init?.headers).get('X-API-Key'),
         body: String(init?.body ?? ''),
       })
-      if (init?.method === 'DELETE') return Promise.resolve(new Response('{}', { status: deleteStatus }))
+      if (init?.method === 'DELETE') return Promise.resolve(new Response(deleteBody, { status: deleteStatus }))
       return Promise.resolve(
         configureStatus === 201
           ? Response.json({ phone_number: NUMBER, sip_trunk_id: 'T2', dispatch_rule_id: 'R2', message: 'ok' }, {
             status: 201,
           })
-          : Response.json({ detail: `Bad number, key ${HK_KEY}` }, { status: configureStatus }),
+          : Response.json({ detail: configureDetail || `Bad number, key ${HK_KEY}` }, { status: configureStatus }),
       )
     }
     try {
@@ -809,6 +984,10 @@ Deno.test('/v1/voice/inbound: connect (with and without previous), remove, not_s
         phone_number: NUMBER,
         webhook_url: `${PUBLIC_URL}/v1/voice/line/${LINE}`,
         provider: 'plivo',
+        noise_cancellation: true,
+        noise_cancellation_provider: 'krisp_viva',
+        noise_cancellation_level: 75,
+        recording_disclosure: true,
       })
 
       seen.length = 0
@@ -825,11 +1004,30 @@ Deno.test('/v1/voice/inbound: connect (with and without previous), remove, not_s
       assert.deepEqual(await res.json(), { ok: true })
       assert.equal(seen[0].method, 'DELETE')
 
+      // A dispatch rule already gone: HeyKoala answers 500 but the trunk is removed, so it counts as removed.
+      deleteStatus = 500
+      deleteBody = '{"detail":"Dispatch rule SDR_9 not found"}'
+      assert.deepEqual(await (await ask({ heykoala: access, remove: { trunkId: 'T2', ruleId: 'R2' } })).json(), { ok: true })
+      deleteBody = '<html>upstream error</html>'
+      const failedRemove = await (await ask({ heykoala: access, remove: { trunkId: 'T2', ruleId: 'R2' } })).json()
+      assert.equal(failedRemove.code, 'voice_failed')
+      assert.ok(failedRemove.detail.startsWith('500'))
+      deleteStatus = 200
+
       configureStatus = 422
       const refused = await (await ask({ heykoala: access, connect })).json()
       assert.equal(refused.code, 'voice_failed')
       assert.ok(refused.detail.startsWith('422 Bad number'))
       assert.ok(!JSON.stringify(refused).includes(HK_KEY))
+
+      // A number HeyKoala already holds: said plainly, with the trunk's id found inside escaped JSON text.
+      configureStatus = 500
+      configureDetail = 'twirp error: Conflicting inbound SIP Trunks: \\"ST_abc123\\" and \\"ST_new\\"'
+      const conflict = await (await ask({ heykoala: access, connect })).json()
+      assert.equal(conflict.code, 'voice_failed')
+      assert.ok(conflict.detail.includes('already_registered'))
+      assert.ok(conflict.detail.includes('ST_abc123'))
+      configureDetail = ''
 
       for (const bad of [
         { heykoala: access },

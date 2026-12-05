@@ -7,7 +7,13 @@
 // Environment: AGENT_SERVER_TOKEN (required), ALLOWED_TOOL_ORIGINS (comma-separated), AGENT_HOST (default 127.0.0.1;
 // 0.0.0.0 to be reached from Docker; the token check stays), PUBLIC_URL (the tunnel's https address; without it
 // /v1/voice/start answers 503 not_set_up), VOICE_LINE_URL and VOICE_LINE_SECRET (the phone line; unset, the
-// line route answers 404), ZESPAN_* (server/observe.ts; no key, no tracing).
+// line route answers 404), VOICE_OUTBOUND_URL (the app's queue of calls to place: polled every 15 s with the agent
+// token, and in the same round for finished calls' transcripts, fetched from HeyKoala and handed to the app, never
+// logged; unset, no polling), ZESPAN_* (server/observe.ts; no key, no tracing).
+//
+// Outbound calls (one message to one person): POST /v1/voice/outbound (agent token; places one job now),
+// POST /v1/voice/outbound/config/:secret and POST /v1/voice/outbound-events/:secret (HeyKoala; each checked by its own
+// secret), POST /v1/voice/line-url (agent token; the phone line's address for the app).
 
 import { AgentError } from './errors.ts'
 import { runTurn } from './loop.ts'
@@ -26,7 +32,8 @@ import type {
   VoiceStartResult,
 } from './types.ts'
 import { buildConfig, chooseTools } from './voice/config.ts'
-import { configureInbound, INBOUND_PROVIDERS, listProviders, removeInbound, startWebCall, VoiceError } from './voice/heykoala.ts'
+import { configureInbound, fetchTranscript, INBOUND_PROVIDERS, listProviders, placeCall, removeInbound, startWebCall, VoiceError } from './voice/heykoala.ts'
+import { OutboundStore, jobCallId, parseOutboundJob } from './voice/outbound.ts'
 import { type Session, SessionStore, safeEqual } from './voice/sessions.ts'
 import { handleTool } from './voice/tools.ts'
 
@@ -40,12 +47,16 @@ const SESSION_ID = /^[A-Za-z0-9._:-]{1,64}$/
 export interface ServerOptions {
   env: (name: string) => string | undefined
   log?: (line: string) => void
+  fetch?: typeof fetch // the poller's calls to the app's queue (default: the global fetch)
+  pollMs?: number // how often the poller asks for due calls (default 15 s)
 }
 
 export interface Server {
   handler: (req: Request) => Promise<Response>
   observer: Observer
   sweep: () => void // drops expired voice sessions; main calls it every minute
+  pollOutbound: () => Promise<void> // one round of the poller: due calls, placed, results reported
+  startPolling: () => () => void // polls once now and every pollMs when VOICE_OUTBOUND_URL is set; returns its stop
 }
 
 const json = (body: unknown, status = 200) =>
@@ -63,6 +74,7 @@ export function makeServer(options: ServerOptions): Server {
   const observer = observerFromEnv(env)
   const publicUrl = (env('PUBLIC_URL')?.trim() ?? '').replace(/\/+$/, '')
   const sessions = new SessionStore()
+  const outbound = new OutboundStore()
 
   async function authorised(req: Request): Promise<boolean> {
     if (!tokenDigest) return false // no token configured: nobody gets in
@@ -85,7 +97,15 @@ export function makeServer(options: ServerOptions): Server {
     const lineRoute = pathname.match(/^\/v1\/voice\/line\/([A-Za-z0-9_-]{1,200})$/)
     if (req.method === 'POST' && lineRoute) return await voiceLine(req, lineRoute[1])
 
+    const outConfigRoute = pathname.match(/^\/v1\/voice\/outbound\/config\/([A-Za-z0-9_-]{1,100})$/)
+    if (req.method === 'POST' && outConfigRoute) return voiceOutboundConfig(outConfigRoute[1])
+    const outEventRoute = pathname.match(/^\/v1\/voice\/outbound-events\/([A-Za-z0-9_-]{1,100})$/)
+    if (req.method === 'POST' && outEventRoute) return await voiceOutboundEvent(req, outEventRoute[1])
+
     if (!(await authorised(req))) return failure('unauthorised', 401)
+
+    if (req.method === 'POST' && pathname === '/v1/voice/outbound') return await voiceOutbound(await readBody(req))
+    if (req.method === 'POST' && pathname === '/v1/voice/line-url') return voiceLineUrl()
 
     if (req.method === 'POST' && pathname === '/v1/voice/start') return await voiceStart(await readBody(req))
     if (req.method === 'POST' && pathname === '/v1/voice/inbound') return await voiceInbound(await readBody(req))
@@ -268,13 +288,23 @@ export function makeServer(options: ServerOptions): Server {
     if (!publicUrl || !lineUrl || !tokenDigest) return refuse('not_set_up')
     try {
       const body = await readBody(req)
-      if (!isRecord(body) || !isText(body.room_name) || !isString(body.phone_number)) return refuse('bad_request')
+      if (!isRecord(body) || !isText(body.room_name)) return refuse('bad_request')
+      const roomName = body.room_name
+      // HeyKoala may ask again for the same call: the same answer, and no second call record at the app.
+      const kept = sessions.lineAnswer(roomName)
+      if (kept) {
+        logVoice({ event: 'line', outcome: 'replayed' })
+        return json(kept)
+      }
+      // The caller's number may come as phone_number or from_number; a withheld one ("unknown") has no digits and
+      // is sent as empty, so the app answers it as a member of the public.
+      const caller = [body.phone_number, body.from_number].find((v) => typeof v === 'string' && /\d/.test(v))
       const res = await fetch(lineUrl, {
         method: 'POST',
         redirect: 'error',
         signal: AbortSignal.timeout(5000),
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ roomName: body.room_name, phoneNumber: body.phone_number }),
+        body: JSON.stringify({ roomName, phoneNumber: caller ?? '' }),
       })
       if (!res.ok) {
         await res.body?.cancel().catch(() => {})
@@ -293,9 +323,12 @@ export function makeServer(options: ServerOptions): Server {
       if ('error' in opened) return refuse(opened.error)
       const session = opened.session
       session.configured = true
-      session.roomName = body.room_name
-      const config = buildConfig(session, publicUrl)
-      logVoice({ event: 'line', call: session.callId, outcome: 'ok' })
+      session.roomName = roomName
+      const notes: string[] = []
+      const config = buildConfig(session, publicUrl, notes)
+      session.config = config
+      sessions.rememberLine(roomName, config)
+      logVoice({ event: 'line', call: session.callId, outcome: 'ok', ...(notes.length > 0 && { notes }) })
       return json(config)
     } catch {
       return refuse('failed')
@@ -337,14 +370,27 @@ export function makeServer(options: ServerOptions): Server {
       const body = await readBody(req)
       const metadata = isRecord(body) ? parseMetadata(body.metadata) : null
       const session = typeof metadata?.call === 'string' ? sessions.get(metadata.call) : null
-      if (!session || session.configured || !publicUrl) {
+      const roomName = isRecord(body) && isText(body.room_name) ? body.room_name : null
+      if (!session || !publicUrl) {
         logVoice({ event: 'config', outcome: 'refused' })
         return json(REFUSED)
       }
-      session.configured = true // once: a second request for this call is refused
-      session.roomName = isRecord(body) && typeof body.room_name === 'string' ? body.room_name : null
-      const config = buildConfig(session, publicUrl)
-      logVoice({ event: 'config', call: session.callId, outcome: 'ok' })
+      if (session.configured) {
+        // HeyKoala retrying for the same room gets the same answer, word for word; refusing it would end the call.
+        // Any other request for this call (another room, or none named) is refused.
+        if (session.config && roomName !== null && roomName === session.roomName) {
+          logVoice({ event: 'config', call: session.callId, outcome: 'replayed' })
+          return json(session.config)
+        }
+        logVoice({ event: 'config', call: session.callId, outcome: 'refused' })
+        return json(REFUSED)
+      }
+      session.configured = true
+      session.roomName = roomName
+      const notes: string[] = []
+      const config = buildConfig(session, publicUrl, notes)
+      session.config = config
+      logVoice({ event: 'config', call: session.callId, outcome: 'ok', ...(notes.length > 0 && { notes }) })
       return json(config)
     } catch {
       logVoice({ event: 'config', outcome: 'refused' })
@@ -365,11 +411,14 @@ export function makeServer(options: ServerOptions): Server {
 
   async function voiceEvent(req: Request, secret: string): Promise<Response> {
     const session = sessions.byEventSecret(secret)
-    if (!session) return failure('not_found', 404)
+    if (!session) {
+      // A repeat of an end already handled is acknowledged, so HeyKoala does not keep sending it.
+      return sessions.endedRecently(secret) ? json({ ok: true, duplicate: true }) : failure('not_found', 404)
+    }
     const event = readCallEvent(await readBody(req), Date.now() - session.startedAt)
     if (!event.ended) return json({ ok: true })
 
-    sessions.drop(session.callId)
+    sessions.end(session)
     let outcome = 'ended'
     const events = session.request.events
     if (events) {
@@ -449,7 +498,211 @@ export function makeServer(options: ServerOptions): Server {
     }
   }
 
-  return { handler, observer, sweep: () => sessions.sweep() }
+  // ---- calls the app asks for ----
+
+  type Placed = { ok: true; roomName: string | null } | { ok: false; code: 'bad_request' | 'not_set_up' | 'voice_failed'; detail?: string }
+
+  /** Places one call now. Logs the call id, the outcome and the time; never the number, the message, a key or a secret. */
+  async function placeOutbound(body: unknown): Promise<Placed> {
+    const started = performance.now()
+    const callId = jobCallId(body) ?? undefined
+    const done = (outcome: string, answer: Placed): Placed => {
+      logVoice({ event: 'outbound', ...(callId && { call: callId }), outcome, ms: Math.round(performance.now() - started) })
+      return answer
+    }
+    const job = parseOutboundJob(body, allowedOrigins)
+    if (!job || outbound.has(job.callId)) return done('bad_request', { ok: false, code: 'bad_request' })
+    if (!publicUrl.startsWith('https://')) return done('not_set_up', { ok: false, code: 'not_set_up' })
+    const call = outbound.add(job, publicUrl)
+    try {
+      const placed = await placeCall(job.heykoala, {
+        to: job.to,
+        from: job.from,
+        trunkId: job.trunkId,
+        webhookUrl: `${publicUrl}/v1/voice/outbound/config/${call.configSecret}`,
+      })
+      call.roomName = placed.roomName
+      return done('ok', { ok: true, roomName: placed.roomName })
+    } catch (error) {
+      outbound.drop(job.callId)
+      if (error instanceof VoiceError) {
+        const detail = error.detail.slice(0, 300)
+        return done(`failed:${error.status}`, { ok: false, code: 'voice_failed', ...(detail && { detail }) })
+      }
+      throw error
+    }
+  }
+
+  async function voiceOutbound(body: unknown): Promise<Response> {
+    const answer = await placeOutbound(body)
+    if (answer.ok) return json(answer)
+    return json(answer, answer.code === 'bad_request' ? 400 : answer.code === 'not_set_up' ? 503 : 502)
+  }
+
+  /** HeyKoala asks for the call's config by the secret in the path; a repeat gets the same answer. */
+  function voiceOutboundConfig(secret: string): Response {
+    const call = outbound.byConfigSecret(secret)
+    if (!call) {
+      logVoice({ event: 'outbound_config', outcome: 'refused' })
+      return json(REFUSED)
+    }
+    logVoice({ event: 'outbound_config', call: call.job.callId, outcome: 'ok' })
+    return json(call.config)
+  }
+
+  async function voiceOutboundEvent(req: Request, secret: string): Promise<Response> {
+    const call = outbound.byEventSecret(secret)
+    if (!call) return outbound.endedRecently(secret) ? json({ ok: true, duplicate: true }) : failure('not_found', 404)
+    const event = readCallEvent(await readBody(req), Date.now() - call.startedAt)
+    if (!event.ended) return json({ ok: true })
+    outbound.end(call)
+    let outcome = 'ended'
+    const events = call.job.events
+    if (events) {
+      try {
+        const res = await fetch(events.url, {
+          method: 'POST',
+          redirect: 'error',
+          signal: AbortSignal.timeout(6000),
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${events.token}` },
+          body: JSON.stringify({ callId: call.job.callId, seconds: event.seconds, reason: event.reason }),
+        })
+        await res.body?.cancel().catch(() => {})
+        outcome = res.ok ? 'ended' : `ended:forward_${res.status}`
+      } catch {
+        outcome = 'ended:forward_failed'
+      }
+    }
+    logVoice({ event: 'outbound_end', call: call.job.callId, outcome, seconds: event.seconds })
+    return json({ ok: true })
+  }
+
+  /** The organisers' line's address, for the app to show; the secret is the phone line's own. */
+  function voiceLineUrl(): Response {
+    const lineSecret = env('VOICE_LINE_SECRET')?.trim() ?? ''
+    if (!publicUrl || !/^[A-Za-z0-9_-]{1,200}$/.test(lineSecret)) return json({ ok: false, code: 'not_set_up' })
+    return json({ ok: true, url: `${publicUrl}/v1/voice/line/${lineSecret}` })
+  }
+
+  // ---- the poller ----
+
+  const outboundUrl = env('VOICE_OUTBOUND_URL')?.trim() ?? ''
+  const appFetch = options.fetch ?? ((input: Request | URL | string, init?: RequestInit) => fetch(input, init))
+  let polling = false
+
+  async function askQueue(payload: Record<string, unknown>): Promise<unknown> {
+    const res = await appFetch(outboundUrl, {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(10000),
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(payload),
+    })
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
+      throw new Error('queue')
+    }
+    return await res.json()
+  }
+
+  /** One call's transcript: fetched from HeyKoala and handed to the app. Logs the call id, saved or not_ready, the time. */
+  async function handTranscript(raw: unknown): Promise<void> {
+    if (!isRecord(raw) || typeof raw.callId !== 'string' || !/^[0-9a-f]{32}$/.test(raw.callId)) return
+    const callId = raw.callId
+    const started = performance.now()
+    let text: string | null = null
+    const hk = isRecord(raw.heykoala) ? raw.heykoala : null
+    const room = raw.roomName
+    if (
+      hk && typeof hk.baseUrl === 'string' && hk.baseUrl.startsWith('https://') && isText(hk.apiKey) &&
+      typeof room === 'string' && /^[\w.:+-]{1,200}$/.test(room)
+    ) {
+      try {
+        text = await fetchTranscript({ baseUrl: hk.baseUrl, apiKey: hk.apiKey }, room)
+      } catch {
+        text = null
+      }
+    }
+    try {
+      await askQueue({ action: 'transcript', callId, text })
+    } catch { /* the app asks again later */ }
+    logVoice({ event: 'transcript', call: callId, outcome: text === null ? 'not_ready' : 'saved', ms: Math.round(performance.now() - started) })
+  }
+
+  async function pollTranscripts(): Promise<void> {
+    let calls: unknown[] = []
+    try {
+      const answer = await askQueue({ action: 'transcripts' })
+      if (isRecord(answer) && Array.isArray(answer.calls)) calls = answer.calls.slice(0, 5)
+    } catch {
+      return
+    }
+    for (const raw of calls) await handTranscript(raw)
+  }
+
+  async function pollOutbound(): Promise<void> {
+    if (!outboundUrl || !token || polling) return
+    polling = true
+    try {
+      try {
+        await pollCalls()
+      } catch { /* the transcripts step does not depend on it */ }
+      try {
+        await pollTranscripts()
+      } catch { /* nor the calls step on this */ }
+    } finally {
+      polling = false
+    }
+  }
+
+  async function pollCalls(): Promise<void> {
+    {
+      let due: unknown[] = []
+      try {
+        const answer = await askQueue({ action: 'due' })
+        if (isRecord(answer) && Array.isArray(answer.calls)) due = answer.calls.slice(0, 3)
+      } catch {
+        return
+      }
+      for (const raw of due) {
+        let placed: Placed
+        try {
+          placed = await placeOutbound(raw)
+        } catch {
+          placed = { ok: false, code: 'voice_failed' }
+        }
+        const callId = jobCallId(raw)
+        if (!callId) continue
+        const result: Record<string, unknown> = { action: 'result', callId, ok: placed.ok }
+        if (placed.ok) {
+          if (placed.roomName) result.roomName = placed.roomName
+        } else {
+          result.error = (placed.detail || placed.code).slice(0, 300)
+        }
+        try {
+          await askQueue(result)
+        } catch { /* the app asks again when the call is still due */ }
+      }
+    }
+  }
+
+  function startPolling(): () => void {
+    if (!outboundUrl) return () => {}
+    void pollOutbound()
+    const timer = setInterval(() => void pollOutbound(), options.pollMs ?? 15000)
+    return () => clearInterval(timer)
+  }
+
+  return {
+    handler,
+    observer,
+    sweep: () => {
+      sessions.sweep()
+      outbound.sweep()
+    },
+    pollOutbound,
+    startPolling,
+  }
 }
 
 // ---- reading HeyKoala's requests ----
@@ -469,18 +722,35 @@ function parseMetadata(value: unknown): Record<string, unknown> | null {
 }
 
 const ENDED = /(^|[^a-z])end|complete|hangup|hang_up|disconnect|finish/
+/** Events that end a call: the room closing, or a call that never connected. */
+const END_EVENTS = ['room_finished', 'busy', 'no_answer']
+/** Events that never end one, whatever their name contains: egress_ended (the recording) comes before room_finished. */
+const NOT_END_EVENTS = /^(room_started|participant_joined|participant_left|egress_)/
 
 /**
  * A call update: whether it says the call ended, how long it lasted and why. K0 showed room_finished carries
- * call_duration_seconds (and a recording and transcript link, which are never read); a participant leaving is not the
- * end. Seconds come from call_duration_seconds, seconds, duration or call_duration; the reason from reason, status or event.
+ * call_duration_seconds (and a recording and transcript link, which are never read); a participant leaving, and the
+ * recording finishing (egress_ended), are not the end. An update with no event name is read by its words (an older
+ * shape). Seconds come from the first of call_duration_seconds, duration_seconds, room_duration_seconds, duration,
+ * seconds and call_duration that holds a number; the reason from reason, status or event.
  */
 export function readCallEvent(body: unknown, elapsedMs: number): { ended: boolean; seconds: number; reason: string } {
   const data = isRecord(body) ? (isRecord(body.data) ? { ...body, ...body.data } : body) : {}
   const text = (key: string) => typeof data[key] === 'string' ? (data[key] as string).toLowerCase() : ''
-  const ended = ['status', 'event', 'type', 'reason'].some((key) => ENDED.test(text(key)))
+  const name = text('event') || text('type')
+  const ended = END_EVENTS.includes(name) ||
+    (!NOT_END_EVENTS.test(name) && ['status', 'event', 'type', 'reason'].some((key) => ENDED.test(text(key))))
   let seconds = Math.round(elapsedMs / 1000) // the gateway's own clock, when the update has no figure
-  for (const key of ['call_duration_seconds', 'seconds', 'duration', 'call_duration']) {
+  for (
+    const key of [
+      'call_duration_seconds',
+      'duration_seconds',
+      'room_duration_seconds',
+      'duration',
+      'seconds',
+      'call_duration',
+    ]
+  ) {
     const n = Number(data[key])
     if (data[key] !== undefined && data[key] !== null && data[key] !== '' && Number.isFinite(n) && n >= 0) {
       seconds = Math.round(n)
@@ -666,9 +936,10 @@ if (import.meta.main) {
   const hostname = env('AGENT_HOST')?.trim() || '127.0.0.1'
   const origins = parseOrigins(env('ALLOWED_TOOL_ORIGINS'))
   if (origins.length === 0) console.warn('ALLOWED_TOOL_ORIGINS is empty: every turn will be refused.')
-  const { handler, observer, sweep } = makeServer({ env })
+  const { handler, observer, sweep, startPolling } = makeServer({ env })
   if (!env('PUBLIC_URL')?.trim()) console.warn('PUBLIC_URL is not set: /v1/voice/start will answer not_set_up.')
   setInterval(sweep, 60_000)
+  startPolling()
   console.log(`tracing to Zespan: ${observer.enabled ? 'on' : 'off'}; tool origins: ${origins.join(', ') || 'none'}`)
   // AGENT_PORT lets a second server run beside the first; anything that is not a port falls back to PORT.
   const asked = Number(env('AGENT_PORT'))

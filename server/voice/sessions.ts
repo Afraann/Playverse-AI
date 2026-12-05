@@ -5,6 +5,8 @@ import type { Message, Proposal, ToolSpec, VoiceStartRequest } from '../types.ts
 
 export const SESSION_MS = 20 * 60 * 1000
 export const DEFAULT_TOOL_CALLS = 40
+/** How long a repeated config request or end event is answered as the first was. */
+export const REPLAY_MS = 10 * 60 * 1000
 
 export interface Session {
   callId: string
@@ -15,6 +17,7 @@ export interface Session {
   toolSecret: string
   eventSecret: string
   configured: boolean
+  config: Record<string, unknown> | null // the config answered, replayed word for word if HeyKoala asks again
   roomName: string | null
   toolCalls: number
   openProposal: Proposal | null
@@ -62,6 +65,7 @@ export class SessionStore {
       toolSecret: newSecret(),
       eventSecret: newSecret(),
       configured: false,
+      config: null,
       roomName: null,
       toolCalls: 0,
       openProposal: null,
@@ -97,10 +101,41 @@ export class SessionStore {
     this.sessions.delete(callId)
   }
 
-  /** Drops every expired session. */
+  // ---- what outlives a call for a few minutes: HeyKoala may send the same request again ----
+
+  private readonly ended = new Map<string, number>() // event secret → until when a repeat is acknowledged
+  private readonly lineAnswers = new Map<string, { config: Record<string, unknown>; until: number }>() // by room
+
+  /** Ends a call: drops it, and remembers its event secret so a repeated end event is acknowledged, not refused. */
+  end(session: Session): void {
+    this.sessions.delete(session.callId)
+    this.ended.set(session.eventSecret, this.now() + REPLAY_MS)
+  }
+
+  /** Whether this event secret belongs to a call that ended in the last few minutes. */
+  endedRecently(secret: string): boolean {
+    const now = this.now()
+    let found = false
+    for (const [known, until] of this.ended) if (safeEqual(known, secret) && until > now) found = true
+    return found
+  }
+
+  /** A phone call's config, kept by room so a retried request gets the same answer and no second call record. */
+  rememberLine(roomName: string, config: Record<string, unknown>): void {
+    this.lineAnswers.set(roomName, { config, until: this.now() + REPLAY_MS })
+  }
+
+  lineAnswer(roomName: string): Record<string, unknown> | null {
+    const kept = this.lineAnswers.get(roomName)
+    return kept && kept.until > this.now() ? kept.config : null
+  }
+
+  /** Drops every expired session and every expired remembered answer. */
   sweep(): void {
     const now = this.now()
     for (const [id, session] of this.sessions) if (session.expiresAt <= now) this.sessions.delete(id)
+    for (const [secret, until] of this.ended) if (until <= now) this.ended.delete(secret)
+    for (const [room, kept] of this.lineAnswers) if (kept.until <= now) this.lineAnswers.delete(room)
   }
 
   // Compares against every session, without stopping at the first match.
