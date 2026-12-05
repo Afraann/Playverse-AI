@@ -13,6 +13,13 @@ ask_pixel: for a question your other tools cannot answer directly (comparisons, 
 more than one look-up), say "One moment" and call this with the person's whole question. Say its answer in your own
 words without changing any figure. Never use it to do an action.`
 
+/** The organisers' guide's baseline speech models, proved on a live call; used when the app sends none. */
+export const DEFAULT_STT = { provider: 'inference', config: { model: 'deepgram/nova-3', language: 'en' } }
+export const DEFAULT_TTS = {
+  provider: 'inference',
+  config: { model: 'cartesia/sonic-3', voice: '95d51f79-c397-46f9-b49a-23763d3eaa2d', language: 'en' },
+}
+
 export const ASK_PIXEL: ToolSpec = {
   name: 'ask_pixel',
   description: "Ask Pixel's deeper brain a question that needs more than one look-up. Pass the whole question.",
@@ -81,12 +88,15 @@ export function buildConfig(session: Session, publicUrl: string): Record<string,
     background_sound: voice.backgroundSound,
     max_call_duration: voice.maxCallSeconds,
     max_silence_seconds: voice.maxSilenceSeconds,
-    call_event_webhook: { webhook_url: `${publicUrl}/v1/voice/events/${session.eventSecret}` },
+    stt_config: voice.stt ?? DEFAULT_STT,
+    tts_config: voice.tts ?? DEFAULT_TTS,
+    call_event_webhook: {
+      webhook_url: `${publicUrl}/v1/voice/events/${session.eventSecret}`,
+      call_events: ['room_started', 'room_finished', 'participant_joined', 'participant_left'],
+    },
     metadata: { call: session.callId },
     tools: session.specs.map((spec) => heyKoalaTool(spec, publicUrl, session.toolSecret)),
   }
-  if (voice.stt) config.stt_config = voice.stt
-  if (voice.tts) config.tts_config = voice.tts
   if (voice.inactivitySeconds !== undefined) config.inactivity_timeout = voice.inactivitySeconds
   if (voice.inactivityMessage !== undefined) config.inactivity_message = voice.inactivityMessage
   return { ...config, ...voice.extra }

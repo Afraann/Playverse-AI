@@ -171,6 +171,9 @@ Deno.test('start, then config once: the second request and an unknown call are r
     assert.equal(web.webhook_url, `${PUBLIC_URL}/v1/voice/config`)
     assert.deepEqual(web.metadata, { call: request.callId })
     assert.equal(web.participant_name, 'Ravi')
+    assert.equal(web.noise_cancellation, true)
+    assert.equal(web.noise_cancellation_provider, 'krisp_viva')
+    assert.equal(web.noise_cancellation_level, 75)
 
     const configBody = { room_name: 'webcall-test-1', phone_number: 'unknown', metadata: { call: request.callId } }
     const ask = () => r.call('/v1/voice/config', { body: configBody })
@@ -181,6 +184,13 @@ Deno.test('start, then config once: the second request and an unknown call are r
     assert.ok(first.system_prompt.includes('confirm_action:'))
     assert.deepEqual(first.metadata, { call: request.callId })
     assert.ok(first.call_event_webhook.webhook_url.startsWith(`${PUBLIC_URL}/v1/voice/events/`))
+    assert.deepEqual(first.call_event_webhook.call_events, [
+      'room_started',
+      'room_finished',
+      'participant_joined',
+      'participant_left',
+    ])
+    assert.ok(first.stt_config && first.tts_config && first.llm_config)
     const get = first.tools.find((t: { name: string }) => t.name === 'pause_session')
     assert.equal(get.url, `${PUBLIC_URL}/v1/voice/tool/pause_session`)
     assert.deepEqual(get.parameters, [
@@ -344,7 +354,7 @@ Deno.test('the call-count limit', async () => {
 Deno.test('call events: an end is forwarded with the events token and drops the call', async () => {
   assert.deepEqual(readCallEvent({ status: 'in_progress' }, 5000), { ended: false, seconds: 5, reason: 'in_progress' })
   assert.equal(readCallEvent({ event: 'pending' }, 0).ended, false)
-  for (const event of ['room_started', 'participant_joined', 'egress_started']) {
+  for (const event of ['room_started', 'participant_joined', 'participant_left', 'egress_started']) {
     assert.equal(readCallEvent({ event, room_name: 'r' }, 0).ended, false)
   }
   const endings = [
@@ -353,11 +363,12 @@ Deno.test('call events: an end is forwarded with the events token and drops the 
     { reason: 'hangup' },
     { data: { status: 'disconnected' } },
     { event: 'room_finished' },
-    { event: 'participant_left' },
   ]
   for (const body of endings) {
     assert.equal(readCallEvent(body, 0).ended, true)
   }
+  const finished = { event: 'room_finished', room_name: 'r', call_duration_seconds: 34.75, recording_url: 'https://x.test/rec' }
+  assert.deepEqual(readCallEvent(finished, 99000), { ended: true, seconds: 35, reason: 'room_finished' })
   assert.equal(readCallEvent({ event: 'end', duration: '61.4', reason: 'silence' }, 0).seconds, 61)
 
   await rig(async (r) => {

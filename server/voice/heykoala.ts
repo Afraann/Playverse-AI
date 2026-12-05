@@ -61,6 +61,9 @@ export async function startWebCall(
       participant_identity: participant.identity,
       webhook_url: webhookUrl,
       metadata,
+      noise_cancellation: true,
+      noise_cancellation_provider: 'krisp_viva',
+      noise_cancellation_level: 75,
     }),
   }, timeoutMs) as { token?: unknown; room_name?: unknown } | null
   if (typeof body?.token !== 'string' || typeof body?.room_name !== 'string' || !body.token || !body.room_name) {

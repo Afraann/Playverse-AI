@@ -355,18 +355,19 @@ function parseMetadata(value: unknown): Record<string, unknown> | null {
   return null
 }
 
-const ENDED = /(^|[^a-z])end|complete|hangup|hang_up|disconnect|finish|(^|[^a-z])left/
+const ENDED = /(^|[^a-z])end|complete|hangup|hang_up|disconnect|finish/
 
 /**
- * A call update: whether it says the call ended, how long it lasted and why. K0 has not shown the real shape yet, so
- * this reads the likely keys: seconds from seconds, duration or call_duration; the reason from reason, status or event.
+ * A call update: whether it says the call ended, how long it lasted and why. K0 showed room_finished carries
+ * call_duration_seconds (and a recording and transcript link, which are never read); a participant leaving is not the
+ * end. Seconds come from call_duration_seconds, seconds, duration or call_duration; the reason from reason, status or event.
  */
 export function readCallEvent(body: unknown, elapsedMs: number): { ended: boolean; seconds: number; reason: string } {
   const data = isRecord(body) ? (isRecord(body.data) ? { ...body, ...body.data } : body) : {}
   const text = (key: string) => typeof data[key] === 'string' ? (data[key] as string).toLowerCase() : ''
   const ended = ['status', 'event', 'type', 'reason'].some((key) => ENDED.test(text(key)))
   let seconds = Math.round(elapsedMs / 1000) // the gateway's own clock, when the update has no figure
-  for (const key of ['seconds', 'duration', 'call_duration']) {
+  for (const key of ['call_duration_seconds', 'seconds', 'duration', 'call_duration']) {
     const n = Number(data[key])
     if (data[key] !== undefined && data[key] !== null && data[key] !== '' && Number.isFinite(n) && n >= 0) {
       seconds = Math.round(n)
