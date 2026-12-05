@@ -121,9 +121,6 @@ export interface VoiceStartRequest extends VoiceSession {
   callId: string // made by the app: 32 hex characters
   heykoala: { baseUrl: string; apiKey: string }
   participant: { name: string; identity: string }
-  // Hands-free wake: the words said after the wake word ("start PC 1"), at most 200 characters. The agent acts on them
-  // at once instead of greeting. Spoken content: never log it.
-  opening?: string
 }
 
 export interface VoiceStartResult {

@@ -1,11 +1,13 @@
 // The agent server: POST /v1/turn (a turn as a stream of events), POST /v1/test (does the model call a tool?),
 // GET /health, and the voice gateway (/v1/voice/*). Every route needs `Authorization: Bearer <AGENT_SERVER_TOKEN>`
-// except /health and the three calls HeyKoala makes: /v1/voice/config (a call's one-time id), /v1/voice/tool/:name
-// (a call's tool secret) and /v1/voice/events/:eventSecret (a call's event secret).
+// except /health and the four calls HeyKoala makes: /v1/voice/config (a call's one-time id), /v1/voice/tool/:name
+// (a call's tool secret), /v1/voice/events/:eventSecret (a call's event secret) and /v1/voice/line/:lineSecret (the
+// phone line's secret, VOICE_LINE_SECRET; the app at VOICE_LINE_URL decides who may call).
 //
 // Environment: AGENT_SERVER_TOKEN (required), ALLOWED_TOOL_ORIGINS (comma-separated), AGENT_HOST (default 127.0.0.1;
 // 0.0.0.0 to be reached from Docker; the token check stays), PUBLIC_URL (the tunnel's https address; without it
-// /v1/voice/start answers 503 not_set_up), ZESPAN_* (server/observe.ts; no key, no tracing).
+// /v1/voice/start answers 503 not_set_up), VOICE_LINE_URL and VOICE_LINE_SECRET (the phone line; unset, the
+// line route answers 404), ZESPAN_* (server/observe.ts; no key, no tracing).
 
 import { AgentError } from './errors.ts'
 import { runTurn } from './loop.ts'
@@ -24,8 +26,8 @@ import type {
   VoiceStartResult,
 } from './types.ts'
 import { buildConfig, chooseTools } from './voice/config.ts'
-import { listProviders, startWebCall, VoiceError } from './voice/heykoala.ts'
-import { SessionStore } from './voice/sessions.ts'
+import { configureInbound, INBOUND_PROVIDERS, listProviders, removeInbound, startWebCall, VoiceError } from './voice/heykoala.ts'
+import { type Session, SessionStore, safeEqual } from './voice/sessions.ts'
 import { handleTool } from './voice/tools.ts'
 
 export const PORT = 8787
@@ -80,10 +82,13 @@ export function makeServer(options: ServerOptions): Server {
     if (req.method === 'POST' && toolRoute) return await voiceTool(req, toolRoute[1])
     const eventRoute = pathname.match(/^\/v1\/voice\/events\/([A-Za-z0-9_-]{1,100})$/)
     if (req.method === 'POST' && eventRoute) return await voiceEvent(req, eventRoute[1])
+    const lineRoute = pathname.match(/^\/v1\/voice\/line\/([A-Za-z0-9_-]{1,200})$/)
+    if (req.method === 'POST' && lineRoute) return await voiceLine(req, lineRoute[1])
 
     if (!(await authorised(req))) return failure('unauthorised', 401)
 
     if (req.method === 'POST' && pathname === '/v1/voice/start') return await voiceStart(await readBody(req))
+    if (req.method === 'POST' && pathname === '/v1/voice/inbound') return await voiceInbound(await readBody(req))
     if (req.method === 'POST' && pathname === '/v1/voice/test') return await voiceTest(await readBody(req))
 
     if (req.method === 'POST' && pathname === '/v1/turn') {
@@ -214,6 +219,80 @@ export function makeServer(options: ServerOptions): Server {
   /** One line per call start, tool call and call end: ids, names, milliseconds, outcomes. Nothing a person said. */
   const logVoice = (line: Record<string, unknown>) => log(JSON.stringify({ voice: true, ...line }))
 
+  /** Lists the app's tools and stores the session, for a web call and a phone call alike. */
+  async function openSession(
+    request: VoiceStartRequest,
+  ): Promise<{ session: Session } | { error: string; response: Response }> {
+    let tools, listed: ToolSpec[]
+    try {
+      tools = toolClient(request.tools, allowedOrigins)
+      if (request.events && !allowedOrigins.includes(new URL(request.events.url).origin)) {
+        throw new AgentError('bad_request', 'events origin not allowed')
+      }
+      listed = await tools.list()
+    } catch (error) {
+      if (error instanceof AgentError) {
+        return { error: error.code, response: failure(error.code, error.code === 'bad_request' ? 400 : 502) }
+      }
+      throw error
+    }
+    // The session exists before HeyKoala is asked: its agent may ask for the config before the answer reaches us.
+    const session = sessions.add({
+      callId: request.callId,
+      request,
+      tools,
+      listed,
+      specs: chooseTools(request.voice.brain, listed, request.voice.directTools),
+    })
+    return { session }
+  }
+
+  /** A phone call: HeyKoala asks which config the number gets; the app decides. Never logs the caller's number. */
+  async function voiceLine(req: Request, secret: string): Promise<Response> {
+    const lineSecret = env('VOICE_LINE_SECRET')?.trim() ?? ''
+    const lineUrl = env('VOICE_LINE_URL')?.trim() ?? ''
+    if (!lineSecret || !safeEqual(secret, lineSecret)) return failure('not_found', 404)
+    const refuse = (outcome: string) => {
+      logVoice({ event: 'line', outcome })
+      return json(REFUSED)
+    }
+    if (!publicUrl || !lineUrl || !tokenDigest) return refuse('not_set_up')
+    try {
+      const body = await readBody(req)
+      if (!isRecord(body) || !isText(body.room_name) || !isString(body.phone_number)) return refuse('bad_request')
+      const res = await fetch(lineUrl, {
+        method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(5000),
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ roomName: body.room_name, phoneNumber: body.phone_number }),
+      })
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
+        return refuse(`app_${res.status}`)
+      }
+      const answer = await res.json()
+      if (!isRecord(answer) || answer.allow === false) return refuse('denied')
+      // The session is the app's answer; a phone call has no HeyKoala key or participant of its own to keep.
+      const request = parseVoiceStart({
+        ...answer,
+        heykoala: { baseUrl: 'https://phone.invalid', apiKey: '-' },
+        participant: { name: 'caller', identity: 'phone' },
+      })
+      if (!request || sessions.has(request.callId)) return refuse('bad_request')
+      const opened = await openSession(request)
+      if ('error' in opened) return refuse(opened.error)
+      const session = opened.session
+      session.configured = true
+      session.roomName = body.room_name
+      const config = buildConfig(session, publicUrl)
+      logVoice({ event: 'line', call: session.callId, outcome: 'ok' })
+      return json(config)
+    } catch {
+      return refuse('failed')
+    }
+  }
+
   async function voiceStart(body: unknown): Promise<Response> {
     const started = performance.now()
     const done = (outcome: string, response: Response, call?: string) => {
@@ -225,28 +304,9 @@ export function makeServer(options: ServerOptions): Server {
     if (!request || sessions.has(request.callId)) return done('bad_request', failure('bad_request', 400))
     const call = request.callId
 
-    let tools, listed: ToolSpec[]
-    try {
-      tools = toolClient(request.tools, allowedOrigins)
-      if (request.events && !allowedOrigins.includes(new URL(request.events.url).origin)) {
-        throw new AgentError('bad_request', 'events origin not allowed')
-      }
-      listed = await tools.list()
-    } catch (error) {
-      if (error instanceof AgentError) {
-        return done(error.code, failure(error.code, error.code === 'bad_request' ? 400 : 502), call)
-      }
-      throw error
-    }
-
-    // The session exists before HeyKoala is asked: its agent may ask for the config before the answer reaches us.
-    const session = sessions.add({
-      callId: call,
-      request,
-      tools,
-      listed,
-      specs: chooseTools(request.voice.brain, listed, request.voice.directTools),
-    })
+    const opened = await openSession(request)
+    if ('error' in opened) return done(opened.error, opened.response, call)
+    const session = opened.session
     try {
       const web = await startWebCall(
         request.heykoala,
@@ -320,6 +380,50 @@ export function makeServer(options: ServerOptions): Server {
     }
     logVoice({ event: 'end', call: session.callId, outcome, seconds: event.seconds })
     return json({ ok: true })
+  }
+
+  /** Connects a phone number to this gateway through HeyKoala, or disconnects it. Never logs the number or secrets. */
+  async function voiceInbound(body: unknown): Promise<Response> {
+    const access = isRecord(body) ? parseHeyKoala(body.heykoala) : null
+    const id = (v: unknown): v is string => isText(v) && v.length <= 200
+    const ids = (v: unknown) => isRecord(v) && id(v.trunkId) && id(v.ruleId) ? { trunkId: v.trunkId, ruleId: v.ruleId } : null
+    if (!access || !isRecord(body)) return failure('bad_request', 400)
+    const connect = body.connect
+    const phone = isRecord(connect) && typeof connect.phoneNumber === 'string' && /^\+\d{8,15}$/.test(connect.phoneNumber) &&
+        typeof connect.provider === 'string' && INBOUND_PROVIDERS.includes(connect.provider)
+      ? { phoneNumber: connect.phoneNumber, provider: connect.provider }
+      : null
+    const previous = body.previous === undefined ? undefined : ids(body.previous)
+    const remove = body.remove === undefined ? undefined : ids(body.remove)
+    if (previous === null || remove === null) return failure('bad_request', 400)
+    if (connect !== undefined ? !phone || remove : !remove) return failure('bad_request', 400)
+
+    const lineSecret = env('VOICE_LINE_SECRET')?.trim() ?? ''
+    if (!publicUrl || !lineSecret) {
+      logVoice({ event: 'inbound', outcome: 'not_set_up' })
+      return json({ ok: false, code: 'not_set_up' })
+    }
+    try {
+      if (remove) {
+        await removeInbound(access, remove.trunkId, remove.ruleId)
+        logVoice({ event: 'inbound', action: 'remove', outcome: 'ok' })
+        return json({ ok: true })
+      }
+      if (previous) await removeInbound(access, previous.trunkId, previous.ruleId).catch(() => {})
+      const made = await configureInbound(
+        access,
+        phone!.phoneNumber,
+        `${publicUrl}/v1/voice/line/${lineSecret}`,
+        phone!.provider,
+      )
+      logVoice({ event: 'inbound', action: 'connect', outcome: 'ok' })
+      return json({ ok: true, ...made })
+    } catch (error) {
+      const status = error instanceof VoiceError ? error.status : 0
+      logVoice({ event: 'inbound', outcome: `voice_failed:${status}` })
+      const said = error instanceof VoiceError && error.detail ? ` ${error.detail}` : ''
+      return json({ ok: false, code: 'voice_failed', detail: `${status}${said}` })
+    }
   }
 
   async function voiceTest(body: unknown): Promise<Response> {
@@ -397,12 +501,6 @@ export function parseVoiceStart(body: unknown): VoiceStartRequest | null {
   if (!isRecord(body)) return null
   if (typeof body.callId !== 'string' || !/^[0-9a-f]{32}$/.test(body.callId)) return null
   if (!parseHeyKoala(body.heykoala)) return null
-  if (body.opening !== undefined) {
-    if (typeof body.opening !== 'string') return null
-    const opening = body.opening.trim()
-    if (opening.length > 200) return null
-    body.opening = opening
-  }
   const participant = body.participant
   if (!isRecord(participant) || !isText(participant.name) || !isText(participant.identity)) return null
   if (!isRecord(body.tools) || !isText(body.tools.url) || !isString(body.tools.token)) return null

@@ -9,7 +9,7 @@ export interface HeyKoalaAccess {
 /** Something HeyKoala refused or did not answer. `status` is HTTP's, or 0 for no answer. */
 export class VoiceError extends Error {
   readonly code = 'voice_failed'
-  constructor(readonly status: number) {
+  constructor(readonly status: number, readonly detail = '') {
     super(`voice_failed: ${status}`)
     this.name = 'VoiceError'
   }
@@ -89,4 +89,64 @@ export async function listProviders(access: HeyKoalaAccess, timeoutMs = TIMEOUT_
     }
   }
   return names
+}
+
+const INBOUND_TIMEOUT_MS = 15000
+export const INBOUND_PROVIDERS = ['plivo', 'twilio', 'telnyx', 'piopiy-unlimited', 'piopiy-perminute']
+
+/** HeyKoala's own words for a refusal: its `detail` or `message`, short, with the key struck out if it was echoed. */
+async function refusal(res: Response, apiKey: string): Promise<VoiceError> {
+  let text = ''
+  try {
+    const body = await res.json() as Record<string, unknown> | null
+    const said = body?.detail ?? body?.message
+    text = typeof said === 'string' ? said : ''
+  } catch { /* no message */ }
+  if (apiKey) text = text.replaceAll(apiKey, '[key]')
+  return new VoiceError(res.status, text.slice(0, 200))
+}
+
+async function inbound(access: HeyKoalaAccess, method: string, path: string, body?: unknown): Promise<Response> {
+  try {
+    return await fetch(`${access.baseUrl.replace(/\/+$/, '')}${path}`, {
+      method,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: 'error',
+      signal: AbortSignal.timeout(INBOUND_TIMEOUT_MS),
+      headers: { 'X-API-Key': access.apiKey, 'Content-Type': 'application/json' },
+    })
+  } catch {
+    throw new VoiceError(0)
+  }
+}
+
+/** DELETE /inbound/{trunk}/{rule}: a number that is already gone (404) counts as removed. */
+export async function removeInbound(access: HeyKoalaAccess, trunkId: string, ruleId: string): Promise<void> {
+  const res = await inbound(access, 'DELETE', `/inbound/${encodeURIComponent(trunkId)}/${encodeURIComponent(ruleId)}`)
+  if (res.ok || res.status === 404) {
+    await res.body?.cancel().catch(() => {})
+    return
+  }
+  throw await refusal(res, access.apiKey)
+}
+
+/** POST /inbound/configure: points a phone number at the webhook; keep both ids to change or remove it later. */
+export async function configureInbound(
+  access: HeyKoalaAccess,
+  phoneNumber: string,
+  webhookUrl: string,
+  provider: string,
+): Promise<{ trunkId: string; ruleId: string }> {
+  const res = await inbound(access, 'POST', '/inbound/configure', {
+    phone_number: phoneNumber,
+    webhook_url: webhookUrl,
+    provider,
+  })
+  if (res.status !== 200 && res.status !== 201) throw await refusal(res, access.apiKey)
+  let body: { sip_trunk_id?: unknown; dispatch_rule_id?: unknown } | null = null
+  try {
+    body = await res.json()
+  } catch { /* handled below */ }
+  if (typeof body?.sip_trunk_id !== 'string' || typeof body?.dispatch_rule_id !== 'string') throw new VoiceError(0)
+  return { trunkId: body.sip_trunk_id, ruleId: body.dispatch_rule_id }
 }
