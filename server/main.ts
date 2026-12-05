@@ -397,6 +397,12 @@ export function parseVoiceStart(body: unknown): VoiceStartRequest | null {
   if (!isRecord(body)) return null
   if (typeof body.callId !== 'string' || !/^[0-9a-f]{32}$/.test(body.callId)) return null
   if (!parseHeyKoala(body.heykoala)) return null
+  if (body.opening !== undefined) {
+    if (typeof body.opening !== 'string') return null
+    const opening = body.opening.trim()
+    if (opening.length > 200) return null
+    body.opening = opening
+  }
   const participant = body.participant
   if (!isRecord(participant) || !isText(participant.name) || !isText(participant.identity)) return null
   if (!isRecord(body.tools) || !isText(body.tools.url) || !isString(body.tools.token)) return null

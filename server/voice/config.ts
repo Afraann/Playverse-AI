@@ -81,13 +81,25 @@ function heyKoalaTool(spec: ToolSpec, publicUrl: string, toolSecret: string) {
   }
 }
 
+/** The opening as one safe line to quote in the prompt: quotes, backticks and control characters become spaces. */
+export function cleanOpening(opening: string | undefined): string {
+  return (opening ?? '').replace(/["'`\u2018\u2019\u201C\u201D\p{Cc}\u2028\u2029]/gu, ' ').replace(/\s+/g, ' ').trim()
+}
+
 export function buildConfig(session: Session, publicUrl: string): Record<string, unknown> {
   const { voice } = session.request
+  const opening = cleanOpening(session.request.opening)
   const hasRules = session.specs.some((spec) => spec === CONFIRM_ACTION || spec === ASK_PIXEL)
   const config: Record<string, unknown> = {
     model_type: 'standard', // HeyKoala wants it on every answer
-    system_prompt: hasRules ? `${voice.system}\n\n${GATEWAY_RULES}` : voice.system,
-    first_message: voice.firstMessage,
+    system_prompt: [
+      voice.system,
+      hasRules ? GATEWAY_RULES : '',
+      opening
+        ? `The person has just woken you and said: "${opening}". Act on it straight away (call the right tool now); do not greet.`
+        : '',
+    ].filter(Boolean).join('\n\n'),
+    ...(opening ? {} : { first_message: voice.firstMessage }),
     llm_config: voice.llm,
     thinking_sound: voice.thinkingSound,
     background_sound: voice.backgroundSound,
@@ -102,7 +114,9 @@ export function buildConfig(session: Session, publicUrl: string): Record<string,
     metadata: { call: session.callId },
     tools: session.specs.map((spec) => heyKoalaTool(spec, publicUrl, session.toolSecret)),
   }
-  if (voice.inactivitySeconds !== undefined) config.inactivity_timeout = voice.inactivitySeconds
-  if (voice.inactivityMessage !== undefined) config.inactivity_message = voice.inactivityMessage
+  if (voice.inactivitySeconds !== undefined && voice.inactivityMessage) {
+    config.inactivity_timeout = voice.inactivitySeconds
+    config.inactivity_message = voice.inactivityMessage
+  }
   return { ...config, ...voice.extra }
 }
