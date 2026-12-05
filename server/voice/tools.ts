@@ -2,7 +2,10 @@
 // well-formed, run it through the app's tool server, and answer in words the voice model can say.
 
 import { Ajv, type ValidateFunction } from 'ajv'
-import type { Proposal, ToolResult, ToolSpec, VoiceToolAnswer } from '../types.ts'
+import { runTurn, trimHistory } from '../loop.ts'
+import { makeProvider } from '../providers/index.ts'
+import type { ToolClient } from '../toolClient.ts'
+import type { Proposal, ToolResult, ToolSpec, TurnLimits, VoiceToolAnswer } from '../types.ts'
 import { DEFAULT_TOOL_CALLS, type Session } from './sessions.ts'
 
 const SAY = {
@@ -11,7 +14,15 @@ const SAY = {
   badInput: "I didn't get that clearly. Could you say it again?",
   toolFailed: "I can't reach the café's system right now.",
   notBuilt: "I can't do that yet.",
+  nothingOpen: 'There is nothing waiting to be confirmed.',
+  cancelled: 'Cancelled.',
+  tap: 'Please tap Confirm on your screen.',
+  noAnswer: "I couldn't work that out. Try asking in a simpler way.",
 }
+
+const DEEP_LIMITS: TurnLimits = { modelCalls: 4, toolCalls: 6, ms: 12000, outputTokens: 600 }
+const DEEP_HISTORY = 12
+const MAX_REQUEST = 500
 
 const ajv = new Ajv({ strict: false, allErrors: false })
 const validators = new WeakMap<object, ValidateFunction>()
@@ -78,10 +89,92 @@ const refuse = (code: string, say: string): ToolOutcome => ({ answer: { ok: fals
 
 export type FixedHandler = (session: Session, input: Record<string, unknown>) => Promise<ToolOutcome>
 
-/** The gateway's own tools. KA3 gives confirm_action its body and KA5 gives ask_pixel its. */
+/** The words of a tool result, for the voice model to say. */
+function messageOf(result: ToolResult): string {
+  if (!result.ok) return result.message
+  if ('needsConfirmation' in result) return ''
+  const data = result.data as { message?: unknown } | null
+  return typeof data?.message === 'string' ? data.message : ''
+}
+
+async function confirmAction(session: Session, input: Record<string, unknown>): Promise<ToolOutcome> {
+  const proposal = session.openProposal
+  if (!proposal) return refuse('nothing_open', SAY.nothingOpen)
+  const decision = typeof input.decision === 'string' ? input.decision.trim().toLowerCase() : ''
+  if (decision !== 'yes' && decision !== 'no') return refuse('bad_input', SAY.badInput)
+
+  let result: ToolResult
+  try {
+    result = await session.tools.confirm(proposal.id, decision === 'yes')
+  } catch {
+    return refuse('tool_failed', SAY.toolFailed) // the proposal stays: the person can say yes again
+  }
+  if (decision === 'no') {
+    session.openProposal = null
+    return { answer: { ok: true, say: SAY.cancelled }, outcome: 'ok' }
+  }
+  if (result.ok && !('needsConfirmation' in result)) {
+    session.openProposal = null
+    return { answer: { ok: true, say: messageOf(result) }, outcome: 'ok' }
+  }
+  if (!result.ok && result.code === 'tap_required') return refuse('tap_required', SAY.tap)
+  session.openProposal = null
+  return result.ok ? refuse('not_done', SAY.noAnswer) : refuse(result.code, result.message)
+}
+
+/** The session's tool client as the deep brain sees it: the app's read tools, and nothing else. */
+function readOnly(session: Session): ToolClient {
+  const reads = session.listed.filter((spec) => spec.risk === 'read')
+  return {
+    list: () => Promise.resolve(reads),
+    call(name, input) {
+      if (!reads.some((spec) => spec.name === name)) {
+        return Promise.resolve({ ok: false, code: 'unknown_tool', message: 'There is no tool by that name' })
+      }
+      return session.tools.call(name, input)
+    },
+  }
+}
+
+async function askPixel(session: Session, input: Record<string, unknown>): Promise<ToolOutcome> {
+  const deep = session.request.deep
+  if (!deep) return refuse('not_built', SAY.notBuilt)
+  const question = typeof input.request === 'string' ? input.request.trim() : ''
+  if (question.length < 1 || question.length > MAX_REQUEST) return refuse('bad_input', SAY.badInput)
+
+  let text = ''
+  let code = 'no_answer'
+  try {
+    const events = runTurn({
+      provider: deep.provider,
+      system: deep.system,
+      tools: session.request.tools,
+      history: session.deepHistory,
+      input: { kind: 'say', text: question },
+      limits: { ...DEEP_LIMITS, ...deep.limits },
+    }, { provider: makeProvider(deep.provider), tools: readOnly(session) })
+    for await (const event of events) {
+      if (event.type === 'text') text += (text ? ' ' : '') + event.text
+      else if (event.type === 'error') code = event.code
+      else if (event.type === 'confirm') code = 'no_answer' // cannot happen: the deep brain has no action tools
+      else if (event.type === 'done') {
+        session.deepHistory = trimHistory(event.history, DEEP_HISTORY)
+        if (event.outcome === 'confirm') text = ''
+        else if (event.outcome === 'limit') code = 'limit'
+      }
+    }
+  } catch {
+    code = 'model_failed'
+  }
+  text = text.trim()
+  if (!text || code !== 'no_answer') return refuse(code, SAY.noAnswer)
+  return { answer: { ok: true, say: text }, outcome: 'ok' }
+}
+
+/** The gateway's own tools. */
 export const fixedHandlers: Record<string, FixedHandler> = {
-  confirm_action: () => Promise.resolve(refuse('not_built', SAY.notBuilt)),
-  ask_pixel: () => Promise.resolve(refuse('not_built', SAY.notBuilt)),
+  confirm_action: confirmAction,
+  ask_pixel: askPixel,
 }
 
 export async function handleTool(session: Session, name: string, body: unknown): Promise<ToolOutcome> {

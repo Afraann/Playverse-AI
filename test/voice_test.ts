@@ -4,7 +4,8 @@
 import assert from 'node:assert/strict'
 import { makeServer, readCallEvent } from '../server/main.ts'
 import { chooseTools } from '../server/voice/config.ts'
-import { coerce, unwrap } from '../server/voice/tools.ts'
+import type { Session } from '../server/voice/sessions.ts'
+import { coerce, fixedHandlers, unwrap } from '../server/voice/tools.ts'
 import type { ToolSpec, VoiceStartRequest } from '../server/types.ts'
 import { handler as fakeTools, SPECS } from './fake-tools.ts'
 
@@ -100,8 +101,11 @@ interface Rig {
 
 const newCallId = () => crypto.randomUUID().replaceAll('-', '')
 
-function startRequest(r: Rig, over: Partial<VoiceStartRequest['voice']> & { limits?: { toolCalls: number } } = {}) {
-  const { limits, ...voice } = over
+function startRequest(
+  r: Rig,
+  over: Partial<VoiceStartRequest['voice']> & { limits?: { toolCalls: number }; deepLimits?: { ms: number } } = {},
+) {
+  const { limits, deepLimits, ...voice } = over
   const request = {
     callId: newCallId(),
     heykoala: { baseUrl: HK, apiKey: HK_KEY },
@@ -111,6 +115,7 @@ function startRequest(r: Rig, over: Partial<VoiceStartRequest['voice']> & { limi
     deep: {
       provider: { kind: 'openai', baseUrl: 'https://llm.example.test/v1', model: 'm', apiKey: 'K' },
       system: 's',
+      ...(deepLimits && { limits: deepLimits }),
     },
     ...(limits && { limits }),
     voice: {
@@ -307,8 +312,6 @@ Deno.test('needsConfirmation: awaiting with the summary; a newer proposal declin
     assert.deepEqual(expense.answer, { ok: true, awaiting: 'tap', say: 'Record Rs 120 for tea?' })
     assert.equal(confirms().length, 2) // PC 5's proposal declined
     assert.notEqual(confirms()[0].proposalId, confirms()[1].proposalId)
-    // confirm_action waits for KA3
-    assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.code, 'not_built')
   })
 })
 
@@ -419,4 +422,207 @@ Deno.test('/v1/voice/test lists the LLM providers; it needs the agent token', as
     const res = await r.call('/v1/voice/test', { headers: r.admin, body })
     assert.deepEqual(await res.json(), { ok: false, code: 'voice_failed', detail: '401' })
   }, { heykoalaStatus: 401 })
+})
+
+const confirmBodies = (r: Rig) =>
+  r.tools.seen.filter((s) => s.path === '/_confirm').map((s) => JSON.parse(s.body) as { proposalId: string; ok: boolean })
+
+Deno.test('confirm_action: nothing open, a bad decision, no, and yes', async () => {
+  await rig(async (r) => {
+    const call = await started(r)
+    assert.deepEqual((await call.tool('confirm_action', { decision: 'yes' })).answer, {
+      ok: false,
+      code: 'nothing_open',
+      say: 'There is nothing waiting to be confirmed.',
+    })
+    assert.equal(confirmBodies(r).length, 0)
+
+    await call.tool('pause_session', { pc: 3 })
+    assert.equal((await call.tool('confirm_action', { decision: 'maybe' })).answer.code, 'bad_input')
+    assert.equal((await call.tool('confirm_action', { decision: '' })).answer.code, 'bad_input')
+    assert.equal(confirmBodies(r).length, 0) // still open
+
+    assert.deepEqual((await call.tool('confirm_action', { decision: ' No ' })).answer, { ok: true, say: 'Cancelled.' })
+    assert.deepEqual(confirmBodies(r).map((b) => b.ok), [false])
+    assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.code, 'nothing_open') // cleared
+
+    await call.tool('pause_session', { pc: 4 })
+    assert.deepEqual((await call.tool('confirm_action', { decision: 'YES' })).answer, { ok: true, say: 'Done: Pause PC 4' })
+    assert.deepEqual(confirmBodies(r).map((b) => b.ok), [false, true])
+    assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.code, 'nothing_open') // once only
+  })
+})
+
+Deno.test('confirm_action: a tap is required and the proposal stays; another failure is said and clears it', async () => {
+  await rig(async (r) => {
+    const call = await started(r)
+    await call.tool('record_expense', { amount: 120, note: 'tea' })
+    const tapRequired = {
+      ok: false,
+      code: 'tap_required',
+      say: 'Please tap Confirm on your screen.',
+    }
+    assert.deepEqual((await call.tool('confirm_action', { decision: 'yes' })).answer, tapRequired)
+    assert.deepEqual((await call.tool('confirm_action', { decision: 'yes' })).answer, tapRequired) // kept
+    const proposalId = confirmBodies(r)[0].proposalId
+    const tapped = await fetch(`${r.tools.origin}/_tap/${proposalId}`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer t' },
+    })
+    assert.equal(tapped.status, 200)
+    assert.deepEqual((await call.tool('confirm_action', { decision: 'yes' })).answer, {
+      ok: true,
+      say: 'Done: Record Rs 120 for tea',
+    })
+
+    // Any other answer from the app is said, and the proposal is cleared.
+    await call.tool('pause_session', { pc: 2 })
+    await r.tools.close()
+    assert.deepEqual((await call.tool('confirm_action', { decision: 'yes' })).answer, {
+      ok: false,
+      code: 'tool_failed',
+      say: 'The tool did not answer',
+    })
+    assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.code, 'nothing_open')
+  })
+})
+
+Deno.test('confirm_action: a second action declines the first, and yes confirms only the second', async () => {
+  await rig(async (r) => {
+    const call = await started(r)
+    await call.tool('pause_session', { pc: 3 })
+    await call.tool('pause_session', { pc: 5 })
+    const before = confirmBodies(r)
+    assert.deepEqual(before.map((b) => b.ok), [false])
+    assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.say, 'Done: Pause PC 5')
+    const all = confirmBodies(r)
+    assert.deepEqual(all.map((b) => b.ok), [false, true])
+    assert.notEqual(all[0].proposalId, all[1].proposalId)
+  })
+})
+
+// ask_pixel: the deep brain is a scripted model behind a stubbed fetch.
+
+const LLM = 'https://llm.example.test'
+
+interface Wire {
+  tools: string[]
+  messages: { role: string; content: string | null }[]
+}
+
+/** Answers the deep model's calls from `script` in order; a `null` step never answers (until aborted). */
+function scripted(script: (Record<string, unknown> | null)[]) {
+  const seen: Wire[] = []
+  const realFetch = globalThis.fetch
+  let next = 0
+  globalThis.fetch = (input, init) => {
+    const url = String(input instanceof Request ? input.url : input)
+    if (!url.startsWith(LLM)) return realFetch(input, init)
+    const body = JSON.parse(String(init?.body))
+    seen.push({
+      tools: (body.tools ?? []).map((t: { function: { name: string } }) => t.function.name),
+      messages: body.messages,
+    })
+    const step = script[next++]
+    if (step === null || step === undefined) {
+      return new Promise((_, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
+      })
+    }
+    return Promise.resolve(Response.json({ choices: [{ message: step }], usage: { prompt_tokens: 5, completion_tokens: 5 } }))
+  }
+  return { seen, restore: () => globalThis.fetch = realFetch }
+}
+
+const callOf = (id: string, name: string) => ({
+  content: null,
+  tool_calls: [{ id, type: 'function', function: { name, arguments: '{}' } }],
+})
+const answer = (content: string) => ({ content })
+const BRAINS = ['hybrid', 'delegate'] as const
+
+Deno.test('ask_pixel: two reads then an answer; only read tools are offered; a follow-up has the history', async () => {
+  for (const brain of BRAINS) {
+    await rig(async (r) => {
+      const call = await started(r, { brain, directTools: ['get_floor'] })
+      const model = scripted([
+        callOf('c1', 'get_floor'),
+        callOf('c2', 'get_today'),
+        answer('Three PCs are busy and takings are Rs 4,820.'),
+        answer('Ravi has forty minutes left.'),
+      ])
+      try {
+        const first = await call.tool('ask_pixel', { request: 'How is the café doing?' })
+        assert.deepEqual(first.answer, { ok: true, say: 'Three PCs are busy and takings are Rs 4,820.' })
+        const reads = r.tools.seen.filter((s) => ['/get_floor', '/get_today'].includes(s.path)).map((s) => s.path)
+        assert.deepEqual(reads, ['/get_floor', '/get_today'])
+        for (const wire of model.seen) {
+          assert.deepEqual(wire.tools, ['get_floor', 'get_today', 'get_dues']) // no action, no gateway tool
+        }
+        assert.equal(model.seen.length, 3)
+
+        const second = await call.tool('ask_pixel', { request: 'And how long has Ravi got?' })
+        assert.deepEqual(second.answer, { ok: true, say: 'Ravi has forty minutes left.' })
+        const texts = model.seen[3].messages.map((m) => m.content)
+        assert.ok(texts.includes('How is the café doing?'))
+        assert.ok(texts.includes('Three PCs are busy and takings are Rs 4,820.'))
+        assert.equal(texts.at(-1), 'And how long has Ravi got?')
+      } finally {
+        model.restore()
+      }
+    })
+  }
+})
+
+Deno.test('ask_pixel: the history keeps the last 12 messages; an action tool is refused if called', async () => {
+  await rig(async (r) => {
+    const call = await started(r, { brain: 'delegate' })
+    const model = scripted([
+      callOf('c1', 'pause_session'),
+      answer('I cannot do that.'),
+      ...Array.from({ length: 10 }, (_, i) => answer(`Answer ${i}`)),
+    ])
+    try {
+      const first = await call.tool('ask_pixel', { request: 'Pause PC 3' })
+      assert.equal(first.answer.ok, true)
+      assert.equal(r.tools.seen.filter((s) => s.path === '/pause_session').length, 0) // never reached the app
+      assert.equal(confirmBodies(r).length, 0)
+      for (let i = 0; i < 10; i++) await call.tool('ask_pixel', { request: `Question ${i}` })
+      const last = model.seen.at(-1)!
+      assert.ok(last.messages.length <= 12 + 2) // the system message, the new question, and at most 12 kept
+    } finally {
+      model.restore()
+    }
+  })
+})
+
+Deno.test('ask_pixel: a timeout, a model failure, an empty answer and a bad request fail in words', async () => {
+  const failure = { ok: false, say: "I couldn't work that out. Try asking in a simpler way." }
+  await rig(async (r) => {
+    const call = await started(r, { brain: 'delegate', deepLimits: { ms: 50 } })
+    const model = scripted([null])
+    try {
+      const slow = await call.tool('ask_pixel', { request: 'Slow one' })
+      assert.deepEqual(slow.answer, { ...failure, code: 'timeout' })
+    } finally {
+      model.restore()
+    }
+  })
+  await rig(async (r) => {
+    const call = await started(r, { brain: 'delegate' })
+    const model = scripted([answer('')])
+    try {
+      assert.deepEqual((await call.tool('ask_pixel', { request: 'Say nothing' })).answer.say, failure.say)
+      assert.equal((await call.tool('ask_pixel', { request: '' })).answer.code, 'bad_input')
+      assert.equal((await call.tool('ask_pixel', { request: 'x'.repeat(501) })).answer.code, 'bad_input')
+    } finally {
+      model.restore()
+    }
+  })
+})
+
+Deno.test('ask_pixel: a session without a deep brain answers not_built', async () => {
+  const session = { request: {} } as unknown as Session
+  const outcome = await fixedHandlers.ask_pixel(session, { request: 'anything' })
+  assert.deepEqual(outcome.answer, { ok: false, code: 'not_built', say: "I can't do that yet." })
 })
