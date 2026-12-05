@@ -208,6 +208,13 @@ Deno.test('makeProvider builds the OpenAI provider and refuses bedrock with bad_
 })
 
 // ---- cost, the model override and the stream ----
+Deno.test('with the account own provider key (BYOK), cost 0 plus the upstream cost is the call cost', async () => {
+  const usage = { prompt_tokens: 12, completion_tokens: 5, cost: 0, is_byok: true, cost_details: { upstream_inference_cost: 0.0000037 } }
+  await withFetch(() => json({ ...OK, usage }), async () => {
+    assert.deepEqual((await call()).usage, { input: 12, output: 5, cost: 0.0000037 })
+  })
+})
+
 
 Deno.test('usage.cost is read when it is a number, and is null otherwise', async () => {
   await withFetch(() => json({ ...OK, usage: { prompt_tokens: 5, completion_tokens: 2, cost: 0.00042 } }), async () => {

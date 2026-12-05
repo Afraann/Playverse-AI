@@ -19,7 +19,12 @@ type WireMessage =
 interface WireResponse {
   provider?: unknown
   choices?: { message?: { content?: string | null; tool_calls?: WireToolCall[] } }[]
-  usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: unknown }
+  usage?: {
+    prompt_tokens?: number
+    completion_tokens?: number
+    cost?: unknown
+    cost_details?: { upstream_inference_cost?: unknown } | null
+  }
 }
 
 interface WireChunk {
@@ -78,8 +83,14 @@ export function fromWireToolCalls(calls: WireToolCall[] | undefined): ToolCall[]
   return (calls ?? []).map((c) => ({ id: c.id, name: c.function?.name, input: parseInput(c.function?.arguments) }))
 }
 
-const costOf = (usage: WireResponse['usage'] | null | undefined): number | null =>
-  typeof usage?.cost === 'number' && Number.isFinite(usage.cost) ? usage.cost : null
+const finite = (value: unknown): number | null => (typeof value === 'number' && Number.isFinite(value) ? value : null)
+// OpenRouter's `cost` is what it charged; with the account's own provider key (BYOK) that is 0 and the provider's own
+// price is in cost_details.upstream_inference_cost. The call's cost is the two together.
+const costOf = (usage: WireResponse['usage'] | null | undefined): number | null => {
+  const charged = finite(usage?.cost)
+  const upstream = finite(usage?.cost_details?.upstream_inference_cost)
+  return charged === null && upstream === null ? null : (charged ?? 0) + (upstream ?? 0)
+}
 
 const servedByOf = (provider: unknown): string | null => typeof provider === 'string' && provider ? provider : null
 
