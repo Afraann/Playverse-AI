@@ -78,6 +78,7 @@ Names only; set them in `.env.local` (not committed).
 | `AGENT_SERVER_TOKEN` | required; the token the app presents |
 | `ALLOWED_TOOL_ORIGINS` | comma-separated tool server origins |
 | `PUBLIC_URL` | the public URL HeyKoala reaches (your tunnel); without it `/v1/voice/start` answers `not_set_up` |
+| `VOICE_OUTBOUND_URL` | the app's queue of calls to place: every 15 s the server asks it for due calls (agent token), places each (one message to one person) and reports the result; unset, nothing is polled |
 | `AGENT_HOST` | bind address, default `127.0.0.1` |
 | `ZESPAN_API_KEY`, `ZESPAN_BASE_URL`, `ZESPAN_CAPTURE_TEXT`, `ZESPAN_ENVIRONMENT` | optional tracing |
 

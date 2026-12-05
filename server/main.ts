@@ -7,7 +7,12 @@
 // Environment: AGENT_SERVER_TOKEN (required), ALLOWED_TOOL_ORIGINS (comma-separated), AGENT_HOST (default 127.0.0.1;
 // 0.0.0.0 to be reached from Docker; the token check stays), PUBLIC_URL (the tunnel's https address; without it
 // /v1/voice/start answers 503 not_set_up), VOICE_LINE_URL and VOICE_LINE_SECRET (the phone line; unset, the
-// line route answers 404), ZESPAN_* (server/observe.ts; no key, no tracing).
+// line route answers 404), VOICE_OUTBOUND_URL (the app's queue of calls to place: polled every 15 s with the agent
+// token; unset, no polling), ZESPAN_* (server/observe.ts; no key, no tracing).
+//
+// Outbound calls (one message to one person): POST /v1/voice/outbound (agent token; places one job now),
+// POST /v1/voice/outbound/config/:secret and POST /v1/voice/outbound-events/:secret (HeyKoala; each checked by its own
+// secret), POST /v1/voice/line-url (agent token; the phone line's address for the app).
 
 import { AgentError } from './errors.ts'
 import { runTurn } from './loop.ts'
@@ -26,7 +31,8 @@ import type {
   VoiceStartResult,
 } from './types.ts'
 import { buildConfig, chooseTools } from './voice/config.ts'
-import { configureInbound, INBOUND_PROVIDERS, listProviders, removeInbound, startWebCall, VoiceError } from './voice/heykoala.ts'
+import { configureInbound, INBOUND_PROVIDERS, listProviders, placeCall, removeInbound, startWebCall, VoiceError } from './voice/heykoala.ts'
+import { OutboundStore, jobCallId, parseOutboundJob } from './voice/outbound.ts'
 import { type Session, SessionStore, safeEqual } from './voice/sessions.ts'
 import { handleTool } from './voice/tools.ts'
 
@@ -40,12 +46,16 @@ const SESSION_ID = /^[A-Za-z0-9._:-]{1,64}$/
 export interface ServerOptions {
   env: (name: string) => string | undefined
   log?: (line: string) => void
+  fetch?: typeof fetch // the poller's calls to the app's queue (default: the global fetch)
+  pollMs?: number // how often the poller asks for due calls (default 15 s)
 }
 
 export interface Server {
   handler: (req: Request) => Promise<Response>
   observer: Observer
   sweep: () => void // drops expired voice sessions; main calls it every minute
+  pollOutbound: () => Promise<void> // one round of the poller: due calls, placed, results reported
+  startPolling: () => () => void // polls once now and every pollMs when VOICE_OUTBOUND_URL is set; returns its stop
 }
 
 const json = (body: unknown, status = 200) =>
@@ -63,6 +73,7 @@ export function makeServer(options: ServerOptions): Server {
   const observer = observerFromEnv(env)
   const publicUrl = (env('PUBLIC_URL')?.trim() ?? '').replace(/\/+$/, '')
   const sessions = new SessionStore()
+  const outbound = new OutboundStore()
 
   async function authorised(req: Request): Promise<boolean> {
     if (!tokenDigest) return false // no token configured: nobody gets in
@@ -85,7 +96,15 @@ export function makeServer(options: ServerOptions): Server {
     const lineRoute = pathname.match(/^\/v1\/voice\/line\/([A-Za-z0-9_-]{1,200})$/)
     if (req.method === 'POST' && lineRoute) return await voiceLine(req, lineRoute[1])
 
+    const outConfigRoute = pathname.match(/^\/v1\/voice\/outbound\/config\/([A-Za-z0-9_-]{1,100})$/)
+    if (req.method === 'POST' && outConfigRoute) return voiceOutboundConfig(outConfigRoute[1])
+    const outEventRoute = pathname.match(/^\/v1\/voice\/outbound-events\/([A-Za-z0-9_-]{1,100})$/)
+    if (req.method === 'POST' && outEventRoute) return await voiceOutboundEvent(req, outEventRoute[1])
+
     if (!(await authorised(req))) return failure('unauthorised', 401)
+
+    if (req.method === 'POST' && pathname === '/v1/voice/outbound') return await voiceOutbound(await readBody(req))
+    if (req.method === 'POST' && pathname === '/v1/voice/line-url') return voiceLineUrl()
 
     if (req.method === 'POST' && pathname === '/v1/voice/start') return await voiceStart(await readBody(req))
     if (req.method === 'POST' && pathname === '/v1/voice/inbound') return await voiceInbound(await readBody(req))
@@ -469,7 +488,165 @@ export function makeServer(options: ServerOptions): Server {
     }
   }
 
-  return { handler, observer, sweep: () => sessions.sweep() }
+  // ---- calls the app asks for ----
+
+  type Placed = { ok: true; roomName: string | null } | { ok: false; code: 'bad_request' | 'not_set_up' | 'voice_failed'; detail?: string }
+
+  /** Places one call now. Logs the call id, the outcome and the time; never the number, the message, a key or a secret. */
+  async function placeOutbound(body: unknown): Promise<Placed> {
+    const started = performance.now()
+    const callId = jobCallId(body) ?? undefined
+    const done = (outcome: string, answer: Placed): Placed => {
+      logVoice({ event: 'outbound', ...(callId && { call: callId }), outcome, ms: Math.round(performance.now() - started) })
+      return answer
+    }
+    const job = parseOutboundJob(body, allowedOrigins)
+    if (!job || outbound.has(job.callId)) return done('bad_request', { ok: false, code: 'bad_request' })
+    if (!publicUrl.startsWith('https://')) return done('not_set_up', { ok: false, code: 'not_set_up' })
+    const call = outbound.add(job, publicUrl)
+    try {
+      const placed = await placeCall(job.heykoala, {
+        to: job.to,
+        from: job.from,
+        trunkId: job.trunkId,
+        webhookUrl: `${publicUrl}/v1/voice/outbound/config/${call.configSecret}`,
+      })
+      call.roomName = placed.roomName
+      return done('ok', { ok: true, roomName: placed.roomName })
+    } catch (error) {
+      outbound.drop(job.callId)
+      if (error instanceof VoiceError) {
+        const detail = error.detail.slice(0, 300)
+        return done(`failed:${error.status}`, { ok: false, code: 'voice_failed', ...(detail && { detail }) })
+      }
+      throw error
+    }
+  }
+
+  async function voiceOutbound(body: unknown): Promise<Response> {
+    const answer = await placeOutbound(body)
+    if (answer.ok) return json(answer)
+    return json(answer, answer.code === 'bad_request' ? 400 : answer.code === 'not_set_up' ? 503 : 502)
+  }
+
+  /** HeyKoala asks for the call's config by the secret in the path; a repeat gets the same answer. */
+  function voiceOutboundConfig(secret: string): Response {
+    const call = outbound.byConfigSecret(secret)
+    if (!call) {
+      logVoice({ event: 'outbound_config', outcome: 'refused' })
+      return json(REFUSED)
+    }
+    logVoice({ event: 'outbound_config', call: call.job.callId, outcome: 'ok' })
+    return json(call.config)
+  }
+
+  async function voiceOutboundEvent(req: Request, secret: string): Promise<Response> {
+    const call = outbound.byEventSecret(secret)
+    if (!call) return outbound.endedRecently(secret) ? json({ ok: true, duplicate: true }) : failure('not_found', 404)
+    const event = readCallEvent(await readBody(req), Date.now() - call.startedAt)
+    if (!event.ended) return json({ ok: true })
+    outbound.end(call)
+    let outcome = 'ended'
+    const events = call.job.events
+    if (events) {
+      try {
+        const res = await fetch(events.url, {
+          method: 'POST',
+          redirect: 'error',
+          signal: AbortSignal.timeout(6000),
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${events.token}` },
+          body: JSON.stringify({ callId: call.job.callId, seconds: event.seconds, reason: event.reason }),
+        })
+        await res.body?.cancel().catch(() => {})
+        outcome = res.ok ? 'ended' : `ended:forward_${res.status}`
+      } catch {
+        outcome = 'ended:forward_failed'
+      }
+    }
+    logVoice({ event: 'outbound_end', call: call.job.callId, outcome, seconds: event.seconds })
+    return json({ ok: true })
+  }
+
+  /** The organisers' line's address, for the app to show; the secret is the phone line's own. */
+  function voiceLineUrl(): Response {
+    const lineSecret = env('VOICE_LINE_SECRET')?.trim() ?? ''
+    if (!publicUrl || !/^[A-Za-z0-9_-]{1,200}$/.test(lineSecret)) return json({ ok: false, code: 'not_set_up' })
+    return json({ ok: true, url: `${publicUrl}/v1/voice/line/${lineSecret}` })
+  }
+
+  // ---- the poller ----
+
+  const outboundUrl = env('VOICE_OUTBOUND_URL')?.trim() ?? ''
+  const appFetch = options.fetch ?? ((input: Request | URL | string, init?: RequestInit) => fetch(input, init))
+  let polling = false
+
+  async function askQueue(payload: Record<string, unknown>): Promise<unknown> {
+    const res = await appFetch(outboundUrl, {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(10000),
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(payload),
+    })
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
+      throw new Error('queue')
+    }
+    return await res.json()
+  }
+
+  async function pollOutbound(): Promise<void> {
+    if (!outboundUrl || !token || polling) return
+    polling = true
+    try {
+      let due: unknown[] = []
+      try {
+        const answer = await askQueue({ action: 'due' })
+        if (isRecord(answer) && Array.isArray(answer.calls)) due = answer.calls.slice(0, 3)
+      } catch {
+        return
+      }
+      for (const raw of due) {
+        let placed: Placed
+        try {
+          placed = await placeOutbound(raw)
+        } catch {
+          placed = { ok: false, code: 'voice_failed' }
+        }
+        const callId = jobCallId(raw)
+        if (!callId) continue
+        const result: Record<string, unknown> = { action: 'result', callId, ok: placed.ok }
+        if (placed.ok) {
+          if (placed.roomName) result.roomName = placed.roomName
+        } else {
+          result.error = (placed.detail || placed.code).slice(0, 300)
+        }
+        try {
+          await askQueue(result)
+        } catch { /* the app asks again when the call is still due */ }
+      }
+    } finally {
+      polling = false
+    }
+  }
+
+  function startPolling(): () => void {
+    if (!outboundUrl) return () => {}
+    void pollOutbound()
+    const timer = setInterval(() => void pollOutbound(), options.pollMs ?? 15000)
+    return () => clearInterval(timer)
+  }
+
+  return {
+    handler,
+    observer,
+    sweep: () => {
+      sessions.sweep()
+      outbound.sweep()
+    },
+    pollOutbound,
+    startPolling,
+  }
 }
 
 // ---- reading HeyKoala's requests ----
@@ -689,9 +866,10 @@ if (import.meta.main) {
   const hostname = env('AGENT_HOST')?.trim() || '127.0.0.1'
   const origins = parseOrigins(env('ALLOWED_TOOL_ORIGINS'))
   if (origins.length === 0) console.warn('ALLOWED_TOOL_ORIGINS is empty: every turn will be refused.')
-  const { handler, observer, sweep } = makeServer({ env })
+  const { handler, observer, sweep, startPolling } = makeServer({ env })
   if (!env('PUBLIC_URL')?.trim()) console.warn('PUBLIC_URL is not set: /v1/voice/start will answer not_set_up.')
   setInterval(sweep, 60_000)
+  startPolling()
   console.log(`tracing to Zespan: ${observer.enabled ? 'on' : 'off'}; tool origins: ${origins.join(', ') || 'none'}`)
   Deno.serve({ port: PORT, hostname }, handler)
 }

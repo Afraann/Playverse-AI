@@ -168,6 +168,15 @@ function section(
   return chosen
 }
 
+/** A section the app chose, cleaned as a web or phone call's is (for calls built outside `buildConfig`). */
+export function cleanVoiceSection(
+  name: 'stt' | 'llm' | 'tts',
+  value: unknown,
+  notes: string[] = [],
+): Record<string, unknown> {
+  return section(name, value, notes)
+}
+
 /** Fields the gateway always sets itself: `extra` can never replace them (a stored events URL once diverted every
  * call's events elsewhere), and noise cancellation belongs to the number or the web call, not to this answer. */
 const NEVER_FROM_EXTRA = ['allow', 'system_prompt', 'metadata', 'call_event_webhook', 'tools']

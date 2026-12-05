@@ -191,3 +191,50 @@ export async function configureInbound(
   if (typeof body?.sip_trunk_id !== 'string' || typeof body?.dispatch_rule_id !== 'string') throw new VoiceError(0)
   return { trunkId: body.sip_trunk_id, ruleId: body.dispatch_rule_id }
 }
+
+const CALL_TIMEOUT_MS = 20000
+
+/**
+ * POST /call: HeyKoala rings `to` from `from` over the organisers' trunk and fetches the call's config from
+ * `webhookUrl`. A 2xx with `failed > 0` or a first result that did not succeed is a failure, with HeyKoala's words.
+ */
+export async function placeCall(
+  access: HeyKoalaAccess,
+  call: { to: string; from: string; trunkId: string; webhookUrl: string },
+  timeoutMs = CALL_TIMEOUT_MS,
+): Promise<{ roomName: string | null }> {
+  let res: Response
+  try {
+    res = await fetch(`${access.baseUrl.replace(/\/+$/, '')}/call`, {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { 'X-API-Key': access.apiKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        phone_numbers: [call.to],
+        from_number: call.from,
+        sip_trunk_id: call.trunkId,
+        webhook_url: call.webhookUrl,
+        ...LINE_SETTINGS,
+      }),
+    })
+  } catch {
+    throw new VoiceError(0)
+  }
+  if (res.status < 200 || res.status > 299) throw await refusal(res, access.apiKey)
+  let body: Record<string, unknown> | null = null
+  try {
+    body = await res.json()
+  } catch {
+    throw new VoiceError(0)
+  }
+  const results = Array.isArray(body?.results) ? body.results as unknown[] : []
+  const first = (results[0] ?? null) as Record<string, unknown> | null
+  if (!body || Number(body.failed) > 0 || first?.success === false) {
+    const said = first?.error ?? first?.message
+    const text = typeof said === 'string' ? said : ''
+    throw new VoiceError(res.status, (access.apiKey ? text.replaceAll(access.apiKey, '[key]') : text).slice(0, 200))
+  }
+  const room = first?.room_name
+  return { roomName: typeof room === 'string' && room ? room : null }
+}
