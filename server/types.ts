@@ -64,6 +64,26 @@ export interface TurnRequest {
   history: Message[]
   input: TurnInput
   limits?: Partial<TurnLimits>
+  /** A cheap check of what the person typed, before the model. A blocked message gets the reply for its reason. */
+  guard?: {
+    model: string
+    replies: { off_topic: string; abuse: string; override: string }
+    context?: number // how many earlier person messages the guard sees; default 3, at most 10
+  }
+  /** Send the answer's words as `text_delta` events while they are written. */
+  stream?: boolean
+  /** Check every answer before it is sent (numbers, key-shaped strings, tool names hidden), with or without a guard. */
+  redact?: boolean
+}
+
+export type GuardVerdict = 'ok' | 'off_topic' | 'abuse' | 'override'
+export type BlockReason = Exclude<GuardVerdict, 'ok'>
+
+/** What the guard's own model call used. cost is OpenRouter's usage.cost in dollars, null when none was sent. */
+export interface CallUsage {
+  input: number
+  output: number
+  cost: number | null
 }
 
 export type ErrorCode = 'unauthorised' | 'bad_request' | 'tools_failed' | 'model_failed' | 'timeout'
@@ -73,15 +93,19 @@ export type AgentEvent =
   | { type: 'tool_start'; name: string; label: string }
   | { type: 'tool_end'; name: string; ok: boolean }
   | { type: 'text'; text: string }
+  | { type: 'text_delta'; text: string }
+  | { type: 'blocked'; reason: BlockReason }
   | { type: 'confirm'; toolCallId: string; proposal: Proposal }
   | {
       type: 'done'
       history: Message[]
-      outcome: 'answered' | 'confirm' | 'limit'
-      usage: { input: number; output: number }
+      outcome: 'answered' | 'confirm' | 'limit' | 'blocked'
+      usage: CallUsage // the turn's model calls, not the guard's
       model: string
       servedBy: string | null
       toolNames: string[]
+      guard: { verdict: GuardVerdict | 'failed' | 'off'; usage: CallUsage | null; ms: number }
+      redacted: number // strings hidden from the answer
     }
   | { type: 'error'; code: ErrorCode }
 

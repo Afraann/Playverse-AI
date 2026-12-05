@@ -125,7 +125,11 @@ export function makeServer(options: ServerOptions): Server {
 
     const started = performance.now()
     const trace = observer.turn({ provider: request.provider, inputKind: request.input.kind, sessionId, userId })
-    const events = runTurn(request, { provider: trace.provider(provider), tools: trace.tools(tools) })
+    const events = runTurn(request, {
+      provider: trace.provider(provider),
+      guardProvider: trace.guardProvider(provider),
+      tools: trace.tools(tools),
+    })
     const encoder = new TextEncoder()
     let last: AgentEvent | null = null
     let finished = false
@@ -149,7 +153,10 @@ export function makeServer(options: ServerOptions): Server {
             ? `error:${last.code}`
             : 'none',
           tools: done ? done.toolNames : [],
-          tokens: done ? done.usage : { input: 0, output: 0 },
+          tokens: done ? { input: done.usage.input, output: done.usage.output } : { input: 0, output: 0 },
+          cost_usd: done ? done.usage.cost : null,
+          guard: done ? done.guard.verdict : null,
+          redacted: done ? done.redacted : 0,
           ms: Math.round(performance.now() - started),
         }))
       }
@@ -617,6 +624,19 @@ export function parseTurnRequest(body: unknown): TurnRequest | null {
       if (!LIMIT_KEYS.includes(key)) return null
       if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null
     }
+  }
+  if (body.stream !== undefined && typeof body.stream !== 'boolean') return null
+  if (body.redact !== undefined && typeof body.redact !== 'boolean') return null
+  if (body.guard !== undefined) {
+    const guard = body.guard
+    if (!isRecord(guard) || !isText(guard.model) || guard.model.length > 300) return null
+    const replies = guard.replies
+    if (!isRecord(replies)) return null
+    for (const key of ['off_topic', 'abuse', 'override']) {
+      const reply = replies[key]
+      if (!isText(reply) || reply.length > 300) return null
+    }
+    if (guard.context !== undefined && (!Number.isInteger(guard.context) || (guard.context as number) < 0 || (guard.context as number) > 10)) return null
   }
   return body as unknown as TurnRequest
 }

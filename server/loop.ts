@@ -3,7 +3,9 @@
 // until the next turn closes it (`confirmed`, or anything else as `declined`).
 
 import { Ajv, type ValidateFunction } from 'ajv'
-import type { Provider } from './providers/provider.ts'
+import { runGuard, type GuardResult } from './guard.ts'
+import { makeDeltaRedactor, redactAnswer } from './redact.ts'
+import type { CompleteResult, Provider } from './providers/provider.ts'
 import type { ToolClient } from './toolClient.ts'
 import type {
   AgentEvent,
@@ -23,6 +25,7 @@ const MAX_TOKENS_PER_CALL = 600
 
 export interface LoopDeps {
   provider: Provider
+  guardProvider?: Provider // what the guard calls; default `provider`. The trace wraps it apart.
   tools: ToolClient
   now?: () => number
 }
@@ -75,6 +78,40 @@ export async function* runTurn(request: TurnRequest, deps: LoopDeps): AsyncGener
   closeOpenCalls(history, request.input)
   if (request.input.kind === 'say') history.push({ role: 'user', text: request.input.text })
 
+  // 2b. The guard, before anything else costs money.
+  let guard: GuardResult | null = null
+  if (request.guard && request.input.kind === 'say') {
+    const keep = Math.min(10, Math.max(0, request.guard.context ?? 3))
+    const earlier = history.slice(0, -1).filter((m) => m.role === 'user').map((m) => (m as { text: string }).text)
+    guard = await runGuard(
+      deps.guardProvider ?? deps.provider,
+      request.guard.model,
+      keep > 0 ? earlier.slice(-keep) : [],
+      request.input.text,
+      { now: () => performance.now() },
+    )
+    if (guard.verdict === 'off_topic' || guard.verdict === 'abuse' || guard.verdict === 'override') {
+      const reply = request.guard.replies[guard.verdict]
+      history.push({ role: 'assistant', text: reply })
+      yield { type: 'blocked', reason: guard.verdict }
+      yield { type: 'text', text: reply }
+      yield {
+        type: 'done',
+        history,
+        outcome: 'blocked',
+        usage: { input: 0, output: 0, cost: null },
+        model: request.provider.model,
+        servedBy: null,
+        toolNames: [],
+        guard,
+        redacted: 0,
+      }
+      return
+    }
+  }
+  // Only when asked (`redact`, or a guard) is anything hidden from the answer: the voice brain uses this loop too.
+  const checked = request.redact === true || request.guard !== undefined
+
   // 3. The app's tools, for this turn.
   let specs: ToolSpec[]
   try {
@@ -84,6 +121,13 @@ export async function* runTurn(request: TurnRequest, deps: LoopDeps): AsyncGener
     return
   }
   const byName = new Map(specs.map((s) => [s.name, s]))
+  let redacted = 0
+  const hide = (text: string): string => {
+    if (!checked) return text
+    const out = redactAnswer(text, specs.map((spec) => spec.name))
+    redacted += out.count
+    return out.text
+  }
   const ajv = new Ajv({ strict: false })
   const validators = new Map<string, ValidateFunction | null>()
   for (const spec of specs) {
@@ -101,9 +145,11 @@ export async function* runTurn(request: TurnRequest, deps: LoopDeps): AsyncGener
   let modelCalls = 0
   let toolCalls = 0
   const usage = { input: 0, output: 0 }
+  let cost: number | null = null
   let servedBy: string | null = null
   const toolNames: string[] = []
   let outcome: 'answered' | 'confirm' | 'limit'
+  const streaming = request.stream === true && typeof deps.provider.stream === 'function'
 
   try {
     // 4. The loop.
@@ -117,31 +163,67 @@ export async function* runTurn(request: TurnRequest, deps: LoopDeps): AsyncGener
 
       yield { type: 'thinking' }
       modelCalls++
-      let answer: Awaited<ReturnType<Provider['complete']>>
+      let answer: CompleteResult
+      const callInput = {
+        system: request.system,
+        messages: history,
+        tools: specs,
+        maxTokens: Math.min(MAX_TOKENS_PER_CALL, limits.outputTokens - usage.output),
+        signal: controller.signal,
+      }
       try {
-        answer = await deps.provider.complete({
-          system: request.system,
-          messages: history,
-          tools: specs,
-          maxTokens: Math.min(MAX_TOKENS_PER_CALL, limits.outputTokens - usage.output),
-          signal: controller.signal,
-        })
+        if (streaming) {
+          // The provider calls back with pieces; they are handed on here, held back until it is safe to send them.
+          const pieces: string[] = []
+          let wake: (() => void) | null = null
+          let finished = false
+          const hold = checked ? makeDeltaRedactor(specs.map((spec) => spec.name)) : null
+          const running = deps.provider.stream!(callInput, (piece) => {
+            const out = hold ? hold.push(piece) : piece
+            if (out) pieces.push(out)
+            wake?.()
+          })
+          const outcomeOf = running.then(
+            (value) => ({ value }),
+            (error: unknown) => ({ error }),
+          ).finally(() => {
+            finished = true
+            wake?.()
+          })
+          while (true) {
+            while (pieces.length > 0) yield { type: 'text_delta', text: pieces.shift()! }
+            if (finished) break
+            await new Promise<void>((resolve) => {
+              wake = resolve
+              if (finished || pieces.length > 0) resolve()
+            })
+          }
+          const settled = await outcomeOf
+          if ('error' in settled) throw settled.error
+          const rest = hold?.flush()
+          if (rest) yield { type: 'text_delta', text: rest }
+          answer = settled.value
+        } else {
+          answer = await deps.provider.complete(callInput)
+        }
       } catch {
         yield { type: 'error', code: controller.signal.aborted ? 'timeout' : 'model_failed' }
         return
       }
       usage.input += answer.usage.input
       usage.output += answer.usage.output
+      if (typeof answer.usage.cost === 'number') cost = (cost ?? 0) + answer.usage.cost
       servedBy = answer.servedBy
 
       const calls: ToolCall[] = answer.toolCalls ?? []
+      const shown = hide(answer.text)
       history.push(
         calls.length > 0
-          ? { role: 'assistant', text: answer.text, toolCalls: calls }
-          : { role: 'assistant', text: answer.text },
+          ? { role: 'assistant', text: shown, toolCalls: calls }
+          : { role: 'assistant', text: shown },
       )
       if (calls.length === 0) {
-        yield { type: 'text', text: answer.text }
+        yield { type: 'text', text: shown }
         outcome = 'answered'
         break
       }
@@ -184,7 +266,7 @@ export async function* runTurn(request: TurnRequest, deps: LoopDeps): AsyncGener
       }
 
       if (proposal) {
-        if (answer.text) yield { type: 'text', text: answer.text }
+        if (shown) yield { type: 'text', text: shown }
         yield { type: 'confirm', ...proposal }
         outcome = 'confirm'
         break
@@ -195,7 +277,17 @@ export async function* runTurn(request: TurnRequest, deps: LoopDeps): AsyncGener
   }
 
   // 5.
-  yield { type: 'done', history, outcome, usage, model: request.provider.model, servedBy, toolNames }
+  yield {
+    type: 'done',
+    history,
+    outcome,
+    usage: { ...usage, cost },
+    model: request.provider.model,
+    servedBy,
+    toolNames,
+    guard: guard ?? { verdict: 'off', usage: null, ms: 0 },
+    redacted,
+  }
 }
 
 function firstError(validate: ValidateFunction): string {

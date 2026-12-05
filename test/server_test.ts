@@ -187,7 +187,7 @@ Deno.test('POST /v1/turn streams the turn as SSE frames, ending in done', async 
     assert.equal(done.outcome, 'answered')
     assert.equal(done.servedBy, 'StubProvider')
     assert.deepEqual(done.toolNames, ['get_floor'])
-    assert.deepEqual(done.usage, { input: 80, output: 14 })
+    assert.deepEqual(done.usage, { input: 80, output: 14, cost: null })
     // The model got the key; the tool server got the turn token.
     assert.equal(models.requests[0].headers.get('Authorization'), `Bearer ${MODEL_KEY}`)
     assert.equal(tools.requests[0].headers.get('Authorization'), `Bearer ${TOOL_TOKEN}`)

@@ -133,7 +133,7 @@ Deno.test('maps the answer back: text, tool calls, usage and who served it', asy
         { id: 't1', name: 'get_floor', input: { zone: 'B' } },
         { id: 't2', name: 'get_time', input: {} },
       ],
-      usage: { input: 300, output: 25 },
+      usage: { input: 300, output: 25, cost: null },
       servedBy: 'Amazon Bedrock',
     })
   })
@@ -205,4 +205,135 @@ Deno.test('makeProvider builds the OpenAI provider and refuses bedrock with bad_
     () => makeProvider({ kind: 'bedrock', region: 'us-east-1', model: 'm' }),
     (e: unknown) => e instanceof AgentError && e.code === 'bad_request',
   )
+})
+
+// ---- cost, the model override and the stream ----
+
+Deno.test('usage.cost is read when it is a number, and is null otherwise', async () => {
+  await withFetch(() => json({ ...OK, usage: { prompt_tokens: 5, completion_tokens: 2, cost: 0.00042 } }), async () => {
+    assert.deepEqual((await call()).usage, { input: 5, output: 2, cost: 0.00042 })
+  })
+  await withFetch(() => json({ ...OK, usage: { prompt_tokens: 5, completion_tokens: 2, cost: 'free' } }), async () => {
+    assert.equal((await call()).usage.cost, null)
+  })
+})
+
+Deno.test('a model named in the call replaces the configured one', async () => {
+  await withFetch(() => json(OK), async (sent) => {
+    await openaiProvider(CONFIG).complete({
+      system: 's',
+      messages: [{ role: 'user', text: 'Hi' }],
+      tools: [],
+      maxTokens: 10,
+      signal: new AbortController().signal,
+      model: 'small/guard',
+    })
+    assert.equal(sent[0].body.model, 'small/guard')
+    assert.equal(sent[0].body.max_tokens, 10)
+  })
+})
+
+const sse = (chunks: (object | string)[], split = 0) => {
+  const text = chunks.map((c) => `data: ${typeof c === 'string' ? c : JSON.stringify(c)}\n\n`).join('')
+  const bytes = new TextEncoder().encode(`: OPENROUTER PROCESSING\n\n${text}`)
+  const size = split || bytes.length
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let at = 0; at < bytes.length; at += size) controller.enqueue(bytes.slice(at, at + size))
+      controller.close()
+    },
+  })
+  return new Response(body, { headers: { 'Content-Type': 'text/event-stream' } })
+}
+
+const streamCall = (onText: (piece: string) => void, signal = new AbortController().signal) =>
+  openaiProvider(CONFIG).stream!({
+    system: 'You are Pixel.',
+    messages: [{ role: 'user', text: 'Hi' }],
+    tools: TOOLS,
+    maxTokens: 400,
+    signal,
+  }, onText)
+
+Deno.test('stream sends stream and include_usage, calls back with each piece, and returns what complete returns', async () => {
+  const chunks = [
+    { provider: 'Amazon Bedrock', choices: [{ delta: { content: 'Two ' } }] },
+    { choices: [{ delta: { content: 'PCs' } }] },
+    { choices: [{ delta: { content: ' are free.' } }] },
+    { choices: [{ delta: {}, finish_reason: 'stop' }] },
+    { choices: [], usage: { prompt_tokens: 120, completion_tokens: 9, cost: 0.0003 } },
+    '[DONE]',
+  ]
+  await withFetch(() => sse(chunks, 7), async (sent) => {
+    const pieces: string[] = []
+    const out = await streamCall((piece) => pieces.push(piece))
+    assert.equal(sent[0].body.stream, true)
+    assert.deepEqual(sent[0].body.stream_options, { include_usage: true })
+    assert.deepEqual(pieces, ['Two ', 'PCs', ' are free.'])
+    assert.deepEqual(out, {
+      text: 'Two PCs are free.',
+      toolCalls: [],
+      usage: { input: 120, output: 9, cost: 0.0003 },
+      servedBy: 'Amazon Bedrock',
+    })
+  })
+})
+
+Deno.test('stream gathers a tool call split across pieces by index, in order', async () => {
+  const chunks = [
+    { choices: [{ delta: { content: 'Looking. ' } }] },
+    { choices: [{ delta: { tool_calls: [{ index: 0, id: 'c1', function: { name: 'get_fl', arguments: '' } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ index: 1, id: 'c2', function: { name: 'get_time', arguments: '{}' } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'oor', arguments: '{"zo' } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: 'ne":"B"}' } }] } }] },
+    { choices: [], usage: { prompt_tokens: 3, completion_tokens: 4 } },
+    '[DONE]',
+  ]
+  await withFetch(() => sse(chunks, 11), async () => {
+    const out = await streamCall(() => {})
+    assert.deepEqual(out.toolCalls, [
+      { id: 'c1', name: 'get_floor', input: { zone: 'B' } },
+      { id: 'c2', name: 'get_time', input: {} },
+    ])
+    assert.equal(out.text, 'Looking. ')
+    assert.deepEqual(out.usage, { input: 3, output: 4, cost: null })
+  })
+})
+
+Deno.test('stream: a non-2xx answer is ProviderError, an error frame after it began is too', async () => {
+  await withFetch(() => json({ error: 'x' }, 429), async () => {
+    const err = await streamCall(() => {}).then(() => null, (e) => e)
+    assert.ok(err instanceof ProviderError)
+    assert.equal(err.status, 429)
+  })
+  await withFetch(() => sse([{ choices: [{ delta: { content: 'Hi' } }] }, { error: { message: 'cut' } }]), async () => {
+    const err = await streamCall(() => {}).then(() => null, (e) => e)
+    assert.ok(err instanceof ProviderError)
+    assert.equal(err.message.includes('cut'), false)
+  })
+})
+
+Deno.test('stream: an abort in the middle of the body rejects', async () => {
+  const controller = new AbortController()
+  const original = globalThis.fetch
+  globalThis.fetch = ((_: string | URL | Request, init?: RequestInit) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"Half "}}]}\n\n'))
+        init?.signal?.addEventListener('abort', () => c.error(new DOMException('aborted', 'AbortError')))
+      },
+    })
+    return Promise.resolve(new Response(body))
+  }) as typeof fetch
+  try {
+    const pieces: string[] = []
+    const running = streamCall((piece) => {
+      pieces.push(piece)
+      controller.abort()
+    }, controller.signal)
+    await assert.rejects(running)
+    assert.deepEqual(pieces, ['Half '])
+  } finally {
+    globalThis.fetch = original
+  }
 })

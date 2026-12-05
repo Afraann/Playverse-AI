@@ -15,17 +15,29 @@
 //   const events = runTurn(request, { provider: trace.provider(provider), tools: trace.tools(tools) })
 //   try { for await (const event of events) { trace.event(event); send(event) } } finally { trace.end() }
 
+import { parseVerdict } from './guard.ts'
 import type { AgentEvent, Message, ProviderConfig, ToolCall, ToolResult, ToolSpec } from './types.ts'
 
 /** A provider, as server/providers makes it. */
 export interface ProviderLike {
-  complete(input: {
-    system: string
-    messages: Message[]
-    tools: ToolSpec[]
-    maxTokens: number
-    signal: AbortSignal
-  }): Promise<{ text: string; toolCalls: ToolCall[]; usage: { input: number; output: number }; servedBy: string | null }>
+  complete(input: CompleteInput): Promise<CompleteOutput>
+  stream?(input: CompleteInput, onText: (piece: string) => void): Promise<CompleteOutput>
+}
+
+interface CompleteInput {
+  system: string
+  messages: Message[]
+  tools: ToolSpec[]
+  maxTokens: number
+  signal: AbortSignal
+  model?: string
+}
+
+interface CompleteOutput {
+  text: string
+  toolCalls: ToolCall[]
+  usage: { input: number; output: number; cost?: number | null }
+  servedBy: string | null
 }
 
 /** The tool client, as server/toolClient.ts makes it. */
@@ -55,6 +67,8 @@ export interface TurnInfo {
 
 export interface TurnTrace {
   provider(inner: ProviderLike): ProviderLike
+  /** The provider the guard calls: each call is a `guard <model>` span, not a `chat` one. */
+  guardProvider(inner: ProviderLike): ProviderLike
   tools(inner: ToolsLike): ToolsLike
   event(event: AgentEvent): void
   end(): void // sends the trace; safe to call twice
@@ -235,8 +249,8 @@ export function makeObserver(options: ObserveOptions = {}): Observer {
     let failure: string | null = null
 
     return {
-      provider: (inner) => ({
-        async complete(input) {
+      provider: (inner) => {
+        const traced = (input: CompleteInput, run: () => Promise<CompleteOutput>) => {
           modelCalls += 1
           const span = open(
             `chat ${model}`,
@@ -254,11 +268,11 @@ export function makeObserver(options: ObserveOptions = {}): Observer {
             },
             root,
           )
-          try {
-            const answer = await inner.complete(input)
+          return run().then((answer) => {
             close(span, {
               'gen_ai.usage.input_tokens': answer.usage.input,
               'gen_ai.usage.output_tokens': answer.usage.output,
+              'gen_ai.usage.cost': answer.usage.cost ?? undefined,
               'gen_ai.response.finish_reasons': [answer.toolCalls.length > 0 ? 'tool_calls' : 'stop'],
               'agent.served_by': answer.servedBy ?? undefined,
               'agent.tool_calls_asked': answer.toolCalls.length,
@@ -269,8 +283,48 @@ export function makeObserver(options: ObserveOptions = {}): Observer {
               }),
             })
             return answer
-          } catch (error) {
+          }, (error) => {
             close(span, { 'error.type': errorName(error) }, errorName(error))
+            throw error
+          })
+        }
+        const wrapped: ProviderLike = { complete: (input) => traced(input, () => inner.complete(input)) }
+        if (inner.stream) {
+          const stream = inner.stream.bind(inner)
+          wrapped.stream = (input, onText) => traced(input, () => stream(input, onText))
+        }
+        return wrapped
+      },
+
+      guardProvider: (inner) => ({
+        async complete(input) {
+          const guardModel = input.model ?? model
+          const span = open(
+            `guard ${guardModel}`,
+            KIND_CLIENT,
+            {
+              'gen_ai.operation.name': 'chat',
+              'zespan.span_kind': 'guardrail',
+              'gen_ai.request.model': guardModel,
+              'gen_ai.provider.name': providerName(info.provider),
+              'server.address': hostOf(info.provider),
+              'gen_ai.request.max_tokens': input.maxTokens,
+              ...(captureText && { 'gen_ai.input.messages': JSON.stringify(input.messages.map(messageParts)) }),
+            },
+            root,
+          )
+          try {
+            const answer = await inner.complete(input)
+            close(span, {
+              'guard.verdict': parseVerdict(answer.text) ?? 'failed',
+              'gen_ai.usage.input_tokens': answer.usage.input,
+              'gen_ai.usage.output_tokens': answer.usage.output,
+              'gen_ai.usage.cost': answer.usage.cost ?? undefined,
+              ...(captureText && { 'gen_ai.output.messages': JSON.stringify([{ role: 'assistant', parts: [{ type: 'text', content: clip(answer.text) }] }]) }),
+            })
+            return answer
+          } catch (error) {
+            close(span, { 'guard.verdict': 'failed', 'error.type': errorName(error) }, errorName(error))
             throw error
           }
         },
@@ -340,6 +394,9 @@ export function makeObserver(options: ObserveOptions = {}): Observer {
             // Named apart from gen_ai.usage.*, so the turn's total is not counted again as a model call.
             'turn.input_tokens': event.usage.input,
             'turn.output_tokens': event.usage.output,
+            'turn.cost_usd': event.usage.cost ?? undefined,
+            'turn.redacted': event.redacted,
+            'turn.blocked': event.outcome === 'blocked',
           }
         } else if (event.type === 'error') {
           outcome = { 'turn.outcome': 'error', 'error.type': event.code }
@@ -373,7 +430,7 @@ export function makeObserver(options: ObserveOptions = {}): Observer {
 /** What the server uses when no key is set: the provider and the tools pass through untouched. */
 const OFF: Observer = {
   enabled: false,
-  turn: () => ({ provider: (inner) => inner, tools: (inner) => inner, event: () => {}, end: () => {} }),
+  turn: () => ({ provider: (inner) => inner, guardProvider: (inner) => inner, tools: (inner) => inner, event: () => {}, end: () => {} }),
   flush: () => Promise.resolve(),
   stats: () => ({ sent: 0, failed: 0, lastProblem: null }),
 }

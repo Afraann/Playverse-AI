@@ -124,7 +124,7 @@ Deno.test('a plain answer: thinking, text, done answered', async () => {
     { role: 'user', text: 'Any PCs free?' },
     { role: 'assistant', text: 'Two PCs are free.' },
   ])
-  assert.deepEqual(done.usage, { input: 10, output: 5 })
+  assert.deepEqual(done.usage, { input: 10, output: 5, cost: null })
   assert.equal(done.model, 'test-model')
   assert.equal(done.servedBy, 'Amazon Bedrock')
   assert.deepEqual(done.toolNames, [])
@@ -163,7 +163,7 @@ Deno.test('two reads then an answer: both run, their results go back to the mode
   ])
   const done = doneOf(events)
   assert.equal(done.outcome, 'answered')
-  assert.deepEqual(done.usage, { input: 20, output: 10 })
+  assert.deepEqual(done.usage, { input: 20, output: 10, cost: null })
   assert.equal(done.servedBy, 'Bedrock 2')
   assert.deepEqual(done.toolNames, ['get_floor', 'get_bookings'])
   assert.equal(done.history.length, 5)
@@ -330,7 +330,7 @@ Deno.test('the model-call limit: the turn ends with the limit text', async () =>
   const done = doneOf(events)
   assert.equal(done.outcome, 'limit')
   assert.deepEqual(done.history.at(-1), { role: 'assistant', text: LIMIT_TEXT })
-  assert.deepEqual(done.usage, { input: 30, output: 15 })
+  assert.deepEqual(done.usage, { input: 30, output: 15, cost: null })
 })
 
 Deno.test('the output-token limit: maxTokens shrinks with what is left, then the turn stops', async () => {
@@ -467,4 +467,250 @@ Deno.test('runTurn trims a long history before the model sees it, keeping a call
   await collect(runTurn(request(plain, say('next')), { provider: second.provider, tools: fakeTools().tools }))
   assert.equal(second.seen[0].messages.length, 25)
   assert.deepEqual(second.seen[0].messages[0], user(6))
+})
+
+// ---- the guard, the answer's check, the cost (GA5) ----
+
+const GUARD = {
+  model: 'guard-model',
+  replies: { off_topic: 'I only help with the cafe.', abuse: 'I will not help with that.', override: 'I cannot do that.' },
+}
+
+/** One provider for the guard and the model: a call that names a model is the guard's. */
+function guardedProvider(verdict: string | Error, answers: Script[]) {
+  const model = fakeProvider(answers)
+  const guardSeen: { model?: string; text: string }[] = []
+  const provider: Provider = {
+    complete(input) {
+      if (input.model === undefined) return model.provider.complete(input)
+      guardSeen.push({ model: input.model, text: (input.messages[0] as { text: string }).text })
+      if (verdict instanceof Error) return Promise.reject(verdict)
+      return Promise.resolve({
+        text: verdict,
+        toolCalls: [],
+        usage: { input: 30, output: 1, cost: 0.00002 },
+        servedBy: null,
+      })
+    },
+  }
+  return { provider, guardSeen, modelCalls: model.seen }
+}
+
+Deno.test('a guard verdict of off_topic, abuse or override blocks: blocked, the reply, done, no model call', async () => {
+  for (const reason of ['off_topic', 'abuse', 'override'] as const) {
+    const { provider, modelCalls, guardSeen } = guardedProvider(reason, [{ text: 'never' }])
+    const { tools, calls } = fakeTools()
+    const events = await collect(runTurn({ ...request([], say('write a poem')), guard: GUARD }, { provider, tools }))
+    assert.deepEqual(types(events), ['blocked', 'text', 'done'])
+    assert.deepEqual(events[0], { type: 'blocked', reason })
+    assert.deepEqual(events[1], { type: 'text', text: GUARD.replies[reason] })
+    const done = doneOf(events)
+    assert.equal(done.outcome, 'blocked')
+    assert.deepEqual(done.history, [
+      { role: 'user', text: 'write a poem' },
+      { role: 'assistant', text: GUARD.replies[reason] },
+    ])
+    assert.deepEqual(done.usage, { input: 0, output: 0, cost: null })
+    assert.equal(done.guard.verdict, reason)
+    assert.deepEqual(done.guard.usage, { input: 30, output: 1, cost: 0.00002 })
+    assert.equal(done.redacted, 0)
+    assert.equal(modelCalls.length, 0)
+    assert.equal(calls.length, 0)
+    assert.equal(guardSeen[0].model, 'guard-model')
+  }
+})
+
+Deno.test('a guard verdict of ok lets the turn go on, and done carries the guard', async () => {
+  const { provider, modelCalls } = guardedProvider('ok', [{ text: 'Two PCs are free.' }])
+  const { tools } = fakeTools()
+  const events = await collect(runTurn({ ...request([], say('Any PCs free?')), guard: GUARD }, { provider, tools }))
+  assert.deepEqual(types(events), ['thinking', 'text', 'done'])
+  assert.equal(doneOf(events).guard.verdict, 'ok')
+  assert.equal(doneOf(events).guard.usage?.cost, 0.00002)
+  assert.equal(modelCalls.length, 1)
+})
+
+Deno.test('a failed guard (an error) lets the turn go on, verdict failed', async () => {
+  const { provider } = guardedProvider(new Error('boom'), [{ text: 'Fine.' }])
+  const { tools } = fakeTools()
+  const events = await collect(runTurn({ ...request([], say('hi')), guard: GUARD }, { provider, tools }))
+  const done = doneOf(events)
+  assert.equal(done.outcome, 'answered')
+  assert.equal(done.guard.verdict, 'failed')
+  assert.equal(done.guard.usage, null)
+})
+
+Deno.test('the guard sees only the last `context` earlier person messages, and not on a confirmed turn', async () => {
+  const history: Message[] = [1, 2, 3, 4, 5].flatMap((n): Message[] => [
+    { role: 'user', text: `earlier${n}` },
+    { role: 'assistant', text: `answer${n}` },
+  ])
+  const { provider, guardSeen } = guardedProvider('ok', [{ text: 'x' }])
+  const { tools } = fakeTools()
+  await collect(runTurn({ ...request(history, say('now')), guard: { ...GUARD, context: 2 } }, { provider, tools }))
+  assert.ok(guardSeen[0].text.includes('earlier5') && guardSeen[0].text.includes('earlier4'))
+  assert.equal(guardSeen[0].text.includes('earlier3'), false)
+
+  const second = guardedProvider('ok', [{ text: 'x' }])
+  const confirmed = request(OPEN, { kind: 'confirmed', toolCallId: 'c1', ok: true, message: 'Done' })
+  const events = await collect(runTurn({ ...confirmed, guard: GUARD }, { provider: second.provider, tools }))
+  assert.equal(second.guardSeen.length, 0)
+  assert.equal(doneOf(events).guard.verdict, 'off')
+})
+
+Deno.test('without a guard nothing changes except guard off and redacted 0', async () => {
+  const { provider } = fakeProvider([{ text: 'Call 9876543210 via get_floor.' }])
+  const { tools } = fakeTools()
+  const events = await collect(runTurn(request([], say('hi')), { provider, tools }))
+  assert.deepEqual(events[1], { type: 'text', text: 'Call 9876543210 via get_floor.' })
+  const done = doneOf(events)
+  assert.deepEqual(done.guard, { verdict: 'off', usage: null, ms: 0 })
+  assert.equal(done.redacted, 0)
+})
+
+Deno.test('with a guard, the text event and the history are redacted and counted', async () => {
+  const { provider } = guardedProvider('ok', [{ text: 'Ring +91 98765 43210, I used get_floor. Total ₹1,240.' }])
+  const { tools } = fakeTools()
+  const events = await collect(runTurn({ ...request([], say('who?')), guard: GUARD }, { provider, tools }))
+  const want = 'Ring [number hidden], I used the app. Total ₹1,240.'
+  assert.deepEqual(events.find((e) => e.type === 'text'), { type: 'text', text: want })
+  const done = doneOf(events)
+  assert.equal(done.redacted, 2)
+  assert.deepEqual(done.history.at(-1), { role: 'assistant', text: want })
+})
+
+Deno.test('redact without a guard: the answer is checked, the guard stays off', async () => {
+  const { provider } = fakeProvider([{ text: 'Call 9876543210 via get_floor.' }])
+  const { tools } = fakeTools()
+  const events = await collect(runTurn({ ...request([], say('hi')), redact: true }, { provider, tools }))
+  assert.deepEqual(events.find((e) => e.type === 'text'), { type: 'text', text: 'Call [number hidden] via the app.' })
+  const done = doneOf(events)
+  assert.deepEqual(done.guard, { verdict: 'off', usage: null, ms: 0 })
+  assert.equal(done.redacted, 2)
+})
+
+Deno.test('cost is summed over the model calls, and null when none sent one', async () => {
+  const usage = (cost?: number | null) => ({ input: 10, output: 5, ...(cost === undefined ? {} : { cost }) })
+  const { tools } = fakeTools()
+  const withCost = fakeProvider([
+    { toolCalls: [call('c1', 'get_floor')], usage: usage(0.001) },
+    { text: 'Done.', usage: usage(0.0005) },
+  ])
+  const a = doneOf(await collect(runTurn(request([], say('x')), { provider: withCost.provider, tools })))
+  assert.deepEqual(a.usage, { input: 20, output: 10, cost: 0.0015 })
+
+  const without = fakeProvider([{ text: 'Done.', usage: usage(null) }])
+  const b = doneOf(await collect(runTurn(request([], say('x')), { provider: without.provider, tools })))
+  assert.equal(b.usage.cost, null)
+})
+
+// ---- words as they are written (GA3) ----
+
+/** A provider whose `stream` calls back with the pieces, then answers as `complete` would. */
+function streamingProvider(script: { pieces: string[]; result: Partial<Answer> }[]) {
+  let i = 0
+  const completeCalls: number[] = []
+  const provider: Provider = {
+    complete() {
+      completeCalls.push(1)
+      return Promise.reject(new Error('complete must not be called'))
+    },
+    stream(_input, onText) {
+      const step = script[Math.min(i++, script.length - 1)]
+      for (const piece of step.pieces) onText(piece)
+      return Promise.resolve({
+        text: step.pieces.join(''),
+        toolCalls: [],
+        usage: { input: 10, output: 5, cost: 0.001 },
+        servedBy: 'Amazon Bedrock',
+        ...step.result,
+      })
+    },
+  }
+  return { provider, completeCalls }
+}
+
+Deno.test('stream: true yields text_delta for each piece in order, then the whole text, then done', async () => {
+  const { provider, completeCalls } = streamingProvider([{ pieces: ['Two PCs ', 'are free.'], result: {} }])
+  const { tools } = fakeTools()
+  const events = await collect(runTurn({ ...request([], say('free?')), stream: true }, { provider, tools }))
+  assert.deepEqual(types(events), ['thinking', 'text_delta', 'text_delta', 'text', 'done'])
+  assert.deepEqual(events[1], { type: 'text_delta', text: 'Two PCs ' }) // no guard: pieces pass as they come
+  assert.deepEqual(events[2], { type: 'text_delta', text: 'are free.' })
+  assert.deepEqual(events[3], { type: 'text', text: 'Two PCs are free.' })
+  assert.equal(doneOf(events).usage.cost, 0.001)
+  assert.equal(completeCalls.length, 0)
+})
+
+Deno.test('stream: without a guard the pieces are passed one by one', async () => {
+  const { provider } = streamingProvider([{ pieces: ['a', 'b', 'c'], result: {} }])
+  const { tools } = fakeTools()
+  const events = await collect(runTurn({ ...request([], say('x')), stream: true }, { provider, tools }))
+  assert.deepEqual(events.filter((e) => e.type === 'text_delta').map((e) => (e as { text: string }).text).join('|'), 'a|b|c')
+})
+
+Deno.test('stream: with a guard a number split across pieces is hidden, and counted once', async () => {
+  const model = streamingProvider([{ pieces: ['Call 98765', ' 43210 now. ', 'Bye.'], result: {} }])
+  const provider: Provider = {
+    ...model.provider,
+    complete: () =>
+      Promise.resolve({ text: 'ok', toolCalls: [], usage: { input: 1, output: 1, cost: null }, servedBy: null }),
+  }
+  const { tools } = fakeTools()
+  const events = await collect(runTurn({ ...request([], say('x')), guard: GUARD, stream: true }, { provider, tools }))
+  const deltas = events.filter((e) => e.type === 'text_delta').map((e) => (e as { text: string }).text)
+  assert.equal(deltas.join(''), 'Call [number hidden] now. Bye.')
+  assert.equal(deltas.join('').includes('98765'), false)
+  assert.equal(doneOf(events).redacted, 1)
+  assert.deepEqual(events.find((e) => e.type === 'text'), { type: 'text', text: 'Call [number hidden] now. Bye.' })
+})
+
+Deno.test('stream: a tool call gathered by the provider runs, and the next call streams the answer', async () => {
+  const { provider } = streamingProvider([
+    { pieces: ['Let me look. '], result: { toolCalls: [call('c1', 'get_floor', { zone: 'A' })] } },
+    { pieces: ['Two ', 'free.'], result: {} },
+  ])
+  const { tools, calls } = fakeTools()
+  const events = await collect(runTurn({ ...request([], say('x')), stream: true }, { provider, tools }))
+  assert.deepEqual(calls, [{ name: 'get_floor', input: { zone: 'A' } }])
+  assert.deepEqual(types(events), [
+    'thinking',
+    'text_delta',
+    'tool_start',
+    'tool_end',
+    'thinking',
+    'text_delta',
+    'text_delta',
+    'text',
+    'done',
+  ])
+  assert.deepEqual(events.at(-2), { type: 'text', text: 'Two free.' })
+})
+
+Deno.test('stream: an abort in the middle of the stream ends the turn with the error timeout', async () => {
+  const provider: Provider = {
+    complete: () => Promise.reject(new Error('no')),
+    stream(input, onText) {
+      onText('Half ')
+      return new Promise((_, reject) => {
+        input.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
+      })
+    },
+  }
+  const { tools } = fakeTools()
+  const events = await collect(runTurn({ ...request([], say('x'), { ms: 30 }), stream: true }, { provider, tools }))
+  assert.deepEqual(types(events), ['thinking', 'text_delta', 'error'])
+  assert.deepEqual(events.at(-1), { type: 'error', code: 'timeout' })
+})
+
+Deno.test('stream: a provider without stream, or a turn without the flag, is the ordinary turn', async () => {
+  const { provider } = fakeProvider([{ text: 'Plain.' }])
+  const { tools } = fakeTools()
+  const flagged = await collect(runTurn({ ...request([], say('x')), stream: true }, { provider, tools }))
+  assert.deepEqual(types(flagged), ['thinking', 'text', 'done'])
+
+  const streamer = streamingProvider([{ pieces: ['x'], result: {} }])
+  const unflagged = { ...streamer.provider, complete: provider.complete }
+  const events = await collect(runTurn(request([], say('x')), { provider: unflagged, tools }))
+  assert.deepEqual(types(events), ['thinking', 'text', 'done'])
 })

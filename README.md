@@ -52,12 +52,31 @@ The answer is a stream of server-sent events, each a JSON object with a `type`:
 | `thinking` | the model is working |
 | `tool_start`, `tool_end` | a tool runs (`name`, and the tool's `label` to show), then ends (`ok`) |
 | `text` | the answer's words |
+| `text_delta` | with `"stream": true`, a piece of the answer's words as it is written; the whole answer still follows as `text` |
+| `blocked` | the guard stopped the message (`reason`: `off_topic`, `abuse` or `override`); a `text` with the reply and a `done` follow |
 | `confirm` | an action tool returned a proposal: show it and ask for Yes or No |
-| `done` | the turn ended: the new `history`, the `outcome` (`answered`, `confirm` or `limit`), usage and model |
+| `done` | the turn ended: the new `history`, the `outcome` (`answered`, `confirm`, `limit` or `blocked`), `usage` (`input`, `output`, `cost`), `model`, `guard` and `redacted` |
 | `error` | the turn failed, with a `code` |
 
 Two optional headers tie a turn to a conversation in the traces: `X-Session-Id` (the conversation's id) and
 `X-User-Id` (the person's id), each up to 64 letters, digits or `._:-`. Anything else is ignored.
+
+## Guard and answer check
+
+A turn may carry `guard: { model, replies: { off_topic, abuse, override }, context? }`. For a typed message the server
+first asks `model` (the same provider, one small call of at most 10 tokens, 3 seconds at most) to sort the message as
+`ok`, `off_topic`, `abuse` or `override`. A message that is not `ok` ends the turn with `blocked`, the matching
+reply as `text`, and `done` with outcome `blocked`; the answering model is never called. A guard that errors, is
+late or answers anything else is `failed`, and the turn goes on. `context` (0 to 10, default 3) is how many earlier
+messages from the person the guard sees.
+
+When the request has a `guard`, every answer is also checked on its way out: runs of 10 or more digits become
+"[number hidden]", key-shaped strings become "[hidden]", and the tool names become "the app". `done.redacted` counts
+what was hidden. With `"stream": true`, `text_delta` pieces are held until a sentence end, a newline or 120
+characters first, so a number split across pieces is still hidden.
+
+`done` always carries `usage.cost` (the sum of the provider's reported cost over the turn's model calls, in
+dollars, or `null`) and `guard: { verdict, usage, ms }` (`verdict` is `off` when no guard was asked for).
 
 ## Retrieval tools
 

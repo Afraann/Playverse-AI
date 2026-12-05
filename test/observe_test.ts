@@ -98,10 +98,12 @@ async function oneTurn(options: { captureText?: boolean; result?: ToolResult } =
     type: 'done',
     history: [],
     outcome: 'answered',
-    usage: { input: 812, output: 46 },
+    usage: { input: 812, output: 46, cost: 0.0021 },
     model: CONFIG.model,
     servedBy: 'Amazon Bedrock',
     toolNames: ['get_floor'],
+    guard: { verdict: 'off', usage: null, ms: 0 },
+    redacted: 0,
   })
   trace.end()
   await observer.flush()
@@ -384,4 +386,104 @@ Deno.test('a malformed result, a failed tool and a tool without a kind add no re
   const failed: ToolResult = { ok: false, code: 'unavailable', message: 'm' }
   assert.equal(retrievalSpans(await retrievalTurn({ kind: 'retrieval', result: failed })).length, 0)
   assert.equal(retrievalSpans(await retrievalTurn({})).length, 0)
+})
+
+// ---- the guard span, the cost, the streamed call (GA5, GA3) ----
+
+Deno.test('a guard span under the turn, a guardrail, with the verdict, tokens and cost; the words only under capture', async () => {
+  for (const captureText of [false, true]) {
+    const { sent, fetcher } = fakeFetch()
+    const observer = makeObserver({ apiKey: 'zsp_test', captureText, fetch: fetcher, now: clock() })
+    const trace = observer.turn({ provider: CONFIG, inputKind: 'say' })
+    const guard = trace.guardProvider({
+      complete: () =>
+        Promise.resolve({
+          text: 'off_topic',
+          toolCalls: [],
+          usage: { input: 31, output: 1, cost: 0.00002 },
+          servedBy: null,
+        }),
+    })
+    await guard.complete({ ...COMPLETE, model: 'small/guard', maxTokens: 10 })
+    trace.event({
+      type: 'done',
+      history: [],
+      outcome: 'blocked',
+      usage: { input: 0, output: 0, cost: null },
+      model: CONFIG.model,
+      servedBy: null,
+      toolNames: [],
+      guard: { verdict: 'off_topic', usage: { input: 31, output: 1, cost: 0.00002 }, ms: 40 },
+      redacted: 0,
+    })
+    trace.end()
+    await observer.flush()
+    const [turn, span] = spansOf(sent[0])
+    assert.equal(span.name, 'guard small/guard')
+    assert.equal(span.parentSpanId, turn.spanId)
+    assert.equal(attribute(span, 'zespan.span_kind'), 'guardrail')
+    assert.equal(attribute(span, 'guard.verdict'), 'off_topic')
+    assert.equal(attribute(span, 'gen_ai.usage.input_tokens'), 31)
+    assert.equal(attribute(span, 'gen_ai.usage.cost'), 0.00002)
+    assert.equal(attribute(turn, 'turn.blocked'), true)
+    assert.equal(attribute(turn, 'turn.redacted'), 0)
+    assert.equal(attribute(turn, 'turn.cost_usd'), undefined)
+    assert.equal(sent[0].body.includes('USER-WORDS'), captureText)
+  }
+})
+
+Deno.test('a failing guard call closes its span as failed and passes the error on', async () => {
+  const { sent, fetcher } = fakeFetch()
+  const observer = makeObserver({ apiKey: 'zsp_test', fetch: fetcher, now: clock() })
+  const trace = observer.turn({ provider: CONFIG, inputKind: 'say' })
+  const guard = trace.guardProvider({ complete: () => Promise.reject(new TypeError('SECRET-DETAIL')) })
+  await assert.rejects(() => guard.complete({ ...COMPLETE, model: 'small/guard' }), TypeError)
+  trace.end()
+  await observer.flush()
+  const span = spansOf(sent[0])[1]
+  assert.equal(attribute(span, 'guard.verdict'), 'failed')
+  assert.equal(sent[0].body.includes('SECRET-DETAIL'), false)
+})
+
+Deno.test('each model call span carries its cost; the turn carries its cost and redacted count', async () => {
+  const { sent } = await oneTurn()
+  const spans = spansOf(sent[0])
+  const turn = spans[0]
+  assert.equal(attribute(turn, 'turn.cost_usd'), 0.0021)
+  assert.equal(attribute(turn, 'turn.redacted'), 0)
+  assert.equal(attribute(turn, 'turn.blocked'), false)
+
+  const { sent: sent2, fetcher } = fakeFetch()
+  const observer = makeObserver({ apiKey: 'zsp_test', fetch: fetcher, now: clock() })
+  const trace = observer.turn({ provider: CONFIG, inputKind: 'say' })
+  await trace.provider({
+    complete: () => Promise.resolve({ text: 'x', toolCalls: [], usage: { input: 1, output: 1, cost: 0.5 }, servedBy: null }),
+  }).complete(COMPLETE)
+  trace.end()
+  await observer.flush()
+  assert.equal(attribute(spansOf(sent2[0])[1], 'gen_ai.usage.cost'), 0.5)
+})
+
+Deno.test('the traced provider passes stream through and closes its span the same way; none when there is none', async () => {
+  const { sent, fetcher } = fakeFetch()
+  const observer = makeObserver({ apiKey: 'zsp_test', fetch: fetcher, now: clock() })
+  const trace = observer.turn({ provider: CONFIG, inputKind: 'say' })
+  const pieces: string[] = []
+  const wrapped = trace.provider({
+    complete: () => Promise.reject(new Error('no')),
+    stream: (_input, onText) => {
+      onText('Two ')
+      return Promise.resolve({ text: 'Two', toolCalls: [], usage: { input: 8, output: 2, cost: 0.1 }, servedBy: null })
+    },
+  })
+  const out = await wrapped.stream!(COMPLETE, (piece) => pieces.push(piece))
+  assert.deepEqual(pieces, ['Two '])
+  assert.equal(out.text, 'Two')
+  assert.equal(trace.provider({ complete: () => Promise.reject(new Error('no')) }).stream, undefined)
+  trace.end()
+  await observer.flush()
+  const chat = spansOf(sent[0])[1]
+  assert.equal(chat.name, 'chat anthropic/claude-haiku-5.5')
+  assert.equal(attribute(chat, 'gen_ai.usage.output_tokens'), 2)
+  assert.equal(attribute(chat, 'gen_ai.usage.cost'), 0.1)
 })
