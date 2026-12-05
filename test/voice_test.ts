@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict'
 import { makeServer, readCallEvent } from '../server/main.ts'
-import { chooseTools } from '../server/voice/config.ts'
+import { buildConfig, chooseTools } from '../server/voice/config.ts'
 import type { Session } from '../server/voice/sessions.ts'
 import { coerce, fixedHandlers, unwrap } from '../server/voice/tools.ts'
 import type { ToolSpec, VoiceStartRequest } from '../server/types.ts'
@@ -255,6 +255,33 @@ Deno.test('the three brains get the tool lists of ARCH 6', async () => {
   })
   const reads = SPECS.filter((s) => s.risk === 'read')
   assert.deepEqual(chooseTools('hybrid', reads, ['get_floor']).map((s) => s.name), ['get_floor', 'ask_pixel'])
+})
+
+Deno.test('a parameter\'s enum reaches HeyKoala; a parameter without one has no enum key', () => {
+  const spec: ToolSpec = {
+    name: 'set_lights',
+    description: 'Turn the lights on or off',
+    input: {
+      type: 'object',
+      properties: {
+        state: { type: 'string', description: 'on or off', enum: ['on', 'off'] },
+        note: { type: 'string', description: 'Anything else', enum: [] },
+      },
+      required: ['state'],
+    },
+    risk: 'confirm',
+    label: 'Lights…',
+  }
+  const session = {
+    callId: 'c',
+    request: { voice: { system: 's', firstMessage: 'f', llm: { provider: 'p', config: {} } } },
+    specs: [spec],
+    toolSecret: 't',
+    eventSecret: 'e',
+  } as unknown as Session
+  const [tool] = buildConfig(session, PUBLIC_URL).tools as { parameters: Record<string, unknown>[] }[]
+  assert.deepEqual(tool.parameters[0].enum, ['on', 'off'])
+  assert.equal('enum' in tool.parameters[1], false)
 })
 
 Deno.test('a tool call needs this call\'s secret; a read answers with data', async () => {

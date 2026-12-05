@@ -72,6 +72,8 @@ function heyKoalaTool(spec: ToolSpec, publicUrl: string, toolSecret: string) {
       description: typeof schema?.description === 'string' ? schema.description : '',
       required: required.includes(name),
       location: 'body',
+      // The guide's optional list of allowed values: the model picks from it instead of guessing a spelling.
+      ...(Array.isArray(schema?.enum) && schema.enum.length > 0 ? { enum: schema.enum } : {}),
     })),
   }
 }
