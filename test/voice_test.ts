@@ -1,0 +1,422 @@
+// The voice gateway, in-process: HeyKoala is a stubbed fetch, the app's tool server is the fake tools on a free port,
+// the app's event receiver is a local stub. Nothing leaves the machine; every key and token here is made up.
+
+import assert from 'node:assert/strict'
+import { makeServer, readCallEvent } from '../server/main.ts'
+import { chooseTools } from '../server/voice/config.ts'
+import { coerce, unwrap } from '../server/voice/tools.ts'
+import type { ToolSpec, VoiceStartRequest } from '../server/types.ts'
+import { handler as fakeTools, SPECS } from './fake-tools.ts'
+
+const SERVER_TOKEN = 'server-token-for-tests'
+const HK_KEY = 'HEYKOALA-KEY-for-tests'
+const CALL_TOKEN = 'CALL-TOKEN-for-tests'
+const EVENTS_TOKEN = 'EVENTS-TOKEN-for-tests'
+const PUBLIC_URL = 'https://tunnel.example.test'
+const HK = 'https://worker.heykoala.ai'
+const SECRET_INPUT = 'SPOKEN-NONSENSE-for-tests'
+
+interface Seen {
+  path: string
+  headers: Headers
+  body: string
+}
+
+function serve(answer: (req: Request, body: string) => Response | Promise<Response>) {
+  const seen: Seen[] = []
+  const server = Deno.serve({ hostname: '127.0.0.1', port: 0, onListen: () => {} }, async (req) => {
+    const body = await req.text()
+    seen.push({ path: new URL(req.url).pathname, headers: req.headers, body })
+    return answer(req, body)
+  })
+  return { origin: `http://127.0.0.1:${server.addr.port}`, seen, close: () => server.shutdown() }
+}
+
+/** The whole rig: the fake tools, an events receiver, a stubbed HeyKoala, and a server. Run `body`, then clean up. */
+async function rig(
+  body: (r: Rig) => Promise<void>,
+  options: { publicUrl?: string; heykoalaStatus?: number } = {},
+) {
+  const tools = serve((req, text) => {
+    // The fake tools read the request body themselves, so hand it a copy.
+    return fakeTools(new Request(req.url, { method: req.method, headers: req.headers, body: text || undefined }))
+  })
+  const events = serve(() => new Response('{}'))
+  const heykoala: Seen[] = []
+  const realFetch = globalThis.fetch
+  globalThis.fetch = (input, init) => {
+    const url = String(input instanceof Request ? input.url : input)
+    if (!url.startsWith(HK)) return realFetch(input, init)
+    heykoala.push({
+      path: new URL(url).pathname + new URL(url).search,
+      headers: new Headers(init?.headers),
+      body: String(init?.body ?? ''),
+    })
+    const status = options.heykoalaStatus ?? 200
+    if (status === 200 && url.endsWith('/providers?type=llm')) {
+      return Promise.resolve(Response.json([{ name: 'bedrock' }, 'openrouter']))
+    }
+    return Promise.resolve(
+      status === 200
+        ? Response.json({ token: 'LIVEKIT-JWT-for-tests', room_name: 'webcall-test-1', agent_name: 'a' })
+        : new Response('{"detail":"Invalid API key HEYKOALA-KEY-for-tests"}', { status }),
+    )
+  }
+  const lines: string[] = []
+  const env: Record<string, string | undefined> = {
+    AGENT_SERVER_TOKEN: SERVER_TOKEN,
+    ALLOWED_TOOL_ORIGINS: `${tools.origin},${events.origin}`,
+    PUBLIC_URL: 'publicUrl' in options ? options.publicUrl : PUBLIC_URL,
+  }
+  const server = makeServer({ env: (name) => env[name], log: (line) => lines.push(line) })
+  const call = (path: string, init: { headers?: Record<string, string>; body?: unknown } = {}) =>
+    server.handler(
+      new Request(`http://gateway.test${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...init.headers },
+        body: JSON.stringify(init.body ?? {}),
+      }),
+    )
+  const admin = { Authorization: `Bearer ${SERVER_TOKEN}` }
+  const rigged: Rig = { tools, events, heykoala, lines, call, admin, server }
+  try {
+    await body(rigged)
+  } finally {
+    globalThis.fetch = realFetch
+    await tools.close()
+    await events.close()
+  }
+}
+
+interface Rig {
+  tools: ReturnType<typeof serve>
+  events: ReturnType<typeof serve>
+  heykoala: Seen[]
+  lines: string[]
+  call: (path: string, init?: { headers?: Record<string, string>; body?: unknown }) => Promise<Response>
+  admin: Record<string, string>
+  server: ReturnType<typeof makeServer>
+}
+
+const newCallId = () => crypto.randomUUID().replaceAll('-', '')
+
+function startRequest(r: Rig, over: Partial<VoiceStartRequest['voice']> & { limits?: { toolCalls: number } } = {}) {
+  const { limits, ...voice } = over
+  const request = {
+    callId: newCallId(),
+    heykoala: { baseUrl: HK, apiKey: HK_KEY },
+    participant: { name: 'Ravi', identity: 'staff-1' },
+    tools: { url: r.tools.origin, token: CALL_TOKEN },
+    events: { url: `${r.events.origin}/agent-events`, token: EVENTS_TOKEN },
+    deep: {
+      provider: { kind: 'openai', baseUrl: 'https://llm.example.test/v1', model: 'm', apiKey: 'K' },
+      system: 's',
+    },
+    ...(limits && { limits }),
+    voice: {
+      brain: 'direct',
+      directTools: ['get_floor'],
+      llm: { provider: 'openrouter', config: { model: 'm' } },
+      system: 'You are Pixel.',
+      firstMessage: 'Hello.',
+      thinkingSound: false,
+      backgroundSound: false,
+      maxCallSeconds: 300,
+      maxSilenceSeconds: 30,
+      ...voice,
+    },
+  }
+  return request
+}
+
+/** Starts a call; returns its id, the config HeyKoala would receive, and the tool secret in it. */
+async function started(r: Rig, over: Parameters<typeof startRequest>[1] = {}) {
+  const request = startRequest(r, over)
+  const res = await r.call('/v1/voice/start', { headers: r.admin, body: request })
+  assert.equal(res.status, 200)
+  const config = await (await r.call('/v1/voice/config', {
+    body: { room_name: 'webcall-test-1', phone_number: 'unknown', metadata: { call: request.callId } },
+  })).json()
+  const tools = config.tools as { name: string; headers: { Authorization: string } }[]
+  const secret = tools[0].headers.Authorization.replace('Bearer ', '')
+  const tool = async (name: string, body: unknown, bearer = secret) => {
+    const res = await r.call(`/v1/voice/tool/${name}`, { headers: { Authorization: `Bearer ${bearer}` }, body })
+    return { status: res.status, answer: await res.json() }
+  }
+  return { request, config, secret, tool }
+}
+
+const names = (config: { tools: { name: string }[] }) => config.tools.map((t) => t.name)
+
+Deno.test('start, then config once: the second request and an unknown call are refused', async () => {
+  await rig(async (r) => {
+    const request = startRequest(r)
+    const res = await r.call('/v1/voice/start', { headers: r.admin, body: request })
+    assert.equal(res.status, 200)
+    assert.deepEqual(await res.json(), {
+      token: 'LIVEKIT-JWT-for-tests',
+      roomName: 'webcall-test-1',
+      callId: request.callId,
+    })
+
+    const sent = r.heykoala[0]
+    assert.equal(sent.path, '/webCall')
+    assert.equal(sent.headers.get('X-API-Key'), HK_KEY)
+    const web = JSON.parse(sent.body)
+    assert.equal(web.webhook_url, `${PUBLIC_URL}/v1/voice/config`)
+    assert.deepEqual(web.metadata, { call: request.callId })
+    assert.equal(web.participant_name, 'Ravi')
+
+    const configBody = { room_name: 'webcall-test-1', phone_number: 'unknown', metadata: { call: request.callId } }
+    const ask = () => r.call('/v1/voice/config', { body: configBody })
+    const first = await (await ask()).json()
+    assert.equal(first.model_type, 'standard')
+    assert.equal(first.first_message, 'Hello.')
+    assert.ok(first.system_prompt.startsWith('You are Pixel.'))
+    assert.ok(first.system_prompt.includes('confirm_action:'))
+    assert.deepEqual(first.metadata, { call: request.callId })
+    assert.ok(first.call_event_webhook.webhook_url.startsWith(`${PUBLIC_URL}/v1/voice/events/`))
+    const get = first.tools.find((t: { name: string }) => t.name === 'pause_session')
+    assert.equal(get.url, `${PUBLIC_URL}/v1/voice/tool/pause_session`)
+    assert.deepEqual(get.parameters, [
+      { name: 'pc', type: 'integer', description: 'The PC number', required: true, location: 'body' },
+    ])
+    assert.ok(/^Bearer [A-Za-z0-9_-]{43}$/.test(get.headers.Authorization))
+
+    assert.deepEqual(await (await ask()).json(), { allow: false })
+    const stranger = await r.call('/v1/voice/config', { body: { metadata: { call: newCallId() } } })
+    assert.deepEqual(await stranger.json(), { allow: false })
+    assert.deepEqual(await (await r.call('/v1/voice/config', { body: 'nonsense' })).json(), { allow: false })
+  })
+})
+
+Deno.test('start: needs the agent token and PUBLIC_URL; a refusal from HeyKoala is voice_failed', async () => {
+  await rig(async (r) => {
+    assert.equal((await r.call('/v1/voice/start', { body: startRequest(r) })).status, 401)
+    const bad = startRequest(r)
+    bad.tools.url = 'http://evil.example.test'
+    assert.equal((await r.call('/v1/voice/start', { headers: r.admin, body: bad })).status, 400)
+    const res = await r.call('/v1/voice/start', { headers: r.admin, body: startRequest(r) })
+    assert.deepEqual(await res.json(), { code: 'voice_failed' })
+    assert.equal(res.status, 502)
+    assert.ok(!r.lines.join('\n').includes(HK_KEY)) // the status only
+  }, { heykoalaStatus: 401 })
+  await rig(async (r) => {
+    const res = await r.call('/v1/voice/start', { headers: r.admin, body: startRequest(r) })
+    assert.equal(res.status, 503)
+    assert.deepEqual(await res.json(), { code: 'not_set_up' })
+  }, { publicUrl: undefined })
+})
+
+Deno.test('the three brains get the tool lists of ARCH 6', async () => {
+  await rig(async (r) => {
+    const direct = await started(r)
+    assert.deepEqual(names(direct.config as never), [
+      'get_floor',
+      'get_today',
+      'get_dues',
+      'pause_session',
+      'record_expense',
+      'confirm_action',
+    ])
+    const hybrid = await started(r, { brain: 'hybrid', directTools: ['get_floor'] })
+    assert.deepEqual(names(hybrid.config as never), [
+      'get_floor',
+      'pause_session',
+      'record_expense',
+      'confirm_action',
+      'ask_pixel',
+    ])
+    const delegate = await started(r, { brain: 'delegate' })
+    assert.deepEqual(names(delegate.config as never), [
+      'pause_session',
+      'record_expense',
+      'confirm_action',
+      'ask_pixel',
+    ])
+    // A tool the call was not given is refused, even though the app has it.
+    assert.equal((await delegate.tool('get_floor', {})).answer.code, 'unknown_tool')
+    assert.equal((await direct.tool('ask_pixel', { request: 'x' })).answer.code, 'unknown_tool')
+  })
+  const reads = SPECS.filter((s) => s.risk === 'read')
+  assert.deepEqual(chooseTools('hybrid', reads, ['get_floor']).map((s) => s.name), ['get_floor', 'ask_pixel'])
+})
+
+Deno.test('a tool call needs this call\'s secret; a read answers with data', async () => {
+  await rig(async (r) => {
+    const call = await started(r)
+    const wrong = await call.tool('get_floor', {}, 'not-the-secret')
+    assert.equal(wrong.status, 401)
+    const ok = await call.tool('get_floor', {})
+    assert.equal(ok.status, 200)
+    assert.equal(ok.answer.ok, true)
+    assert.ok('data' in ok.answer)
+    assert.equal((await call.tool('no_such_tool', {})).answer.code, 'unknown_tool')
+  })
+})
+
+Deno.test('numbers and booleans arrive as strings; a wrapped body is unwrapped; a bad value is refused', async () => {
+  const spec: ToolSpec = {
+    name: 't',
+    description: 'd',
+    input: {
+      type: 'object',
+      properties: { n: { type: 'number' }, i: { type: 'integer' }, b: { type: 'boolean' }, s: { type: 'string' } },
+      required: ['n'],
+    },
+    risk: 'read',
+    label: 'l',
+  }
+  const raw = { n: '30', i: '4', b: 'true', s: 12, extra: 1, gone: null }
+  assert.deepEqual(coerce(spec, raw), { n: 30, i: 4, b: true, s: '12' })
+  assert.deepEqual(coerce(spec, { n: '', b: 'False' }), { n: '', b: false })
+  assert.deepEqual(unwrap({ arguments: { n: 1 } }, spec), { n: 1 })
+  assert.deepEqual(unwrap({ parameters: { n: 1 } }, spec), { n: 1 })
+  assert.deepEqual(unwrap({ input: { n: 1 } }, spec), { n: 1 })
+  assert.deepEqual(unwrap({ n: 1 }, spec), { n: 1 })
+  assert.deepEqual(unwrap('text', spec), {})
+
+  await rig(async (r) => {
+    const call = await started(r)
+    const flat = await call.tool('pause_session', { pc: '3' })
+    assert.deepEqual(flat.answer, { ok: true, awaiting: 'yes_or_no', say: 'Pause PC 3?' })
+    const wrapped = await call.tool('pause_session', { arguments: { pc: '4' } })
+    assert.equal(wrapped.answer.say, 'Pause PC 4?')
+    const bad = await call.tool('pause_session', { pc: SECRET_INPUT })
+    assert.deepEqual(bad.answer, {
+      ok: false,
+      code: 'bad_input',
+      say: "I didn't get that clearly. Could you say it again?",
+    })
+    assert.equal((await call.tool('pause_session', {})).answer.code, 'bad_input')
+  })
+})
+
+Deno.test('needsConfirmation: awaiting with the summary; a newer proposal declines the older', async () => {
+  await rig(async (r) => {
+    const call = await started(r)
+    const confirms = () =>
+      r.tools.seen.filter((s) => s.path === '/_confirm').map((s) => JSON.parse(s.body) as { proposalId: string })
+    await call.tool('pause_session', { pc: 3 })
+    assert.equal(confirms().length, 0)
+    const second = await call.tool('pause_session', { pc: 5 })
+    assert.deepEqual(second.answer, { ok: true, awaiting: 'yes_or_no', say: 'Pause PC 5?' })
+    assert.equal(confirms().length, 1)
+    assert.equal(JSON.parse(r.tools.seen.filter((s) => s.path === '/_confirm')[0].body).ok, false)
+    const expense = await call.tool('record_expense', { amount: '120', note: 'tea' })
+    assert.deepEqual(expense.answer, { ok: true, awaiting: 'tap', say: 'Record Rs 120 for tea?' })
+    assert.equal(confirms().length, 2) // PC 5's proposal declined
+    assert.notEqual(confirms()[0].proposalId, confirms()[1].proposalId)
+    // confirm_action waits for KA3
+    assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.code, 'not_built')
+  })
+})
+
+Deno.test('an app failure and an unreachable app are spoken, not thrown', async () => {
+  await rig(async (r) => {
+    const call = await started(r)
+    await r.tools.close()
+    const down = await call.tool('get_floor', {})
+    assert.deepEqual(down.answer, {
+      ok: false,
+      code: 'tool_failed',
+      say: "I can't reach the café's system right now.",
+    })
+  })
+})
+
+Deno.test('the call-count limit', async () => {
+  await rig(async (r) => {
+    const call = await started(r, { limits: { toolCalls: 2 } } as never)
+    assert.equal((await call.tool('get_floor', {})).answer.ok, true)
+    assert.equal((await call.tool('get_today', {})).answer.ok, true)
+    assert.deepEqual((await call.tool('get_dues', {})).answer, {
+      ok: false,
+      code: 'limit',
+      say: "I've done as much as I can on this call.",
+    })
+  })
+})
+
+Deno.test('call events: an end is forwarded with the events token and drops the call', async () => {
+  assert.deepEqual(readCallEvent({ status: 'in_progress' }, 5000), { ended: false, seconds: 5, reason: 'in_progress' })
+  assert.equal(readCallEvent({ event: 'pending' }, 0).ended, false)
+  for (const event of ['room_started', 'participant_joined', 'egress_started']) {
+    assert.equal(readCallEvent({ event, room_name: 'r' }, 0).ended, false)
+  }
+  const endings = [
+    { status: 'completed' },
+    { event: 'call_ended' },
+    { reason: 'hangup' },
+    { data: { status: 'disconnected' } },
+    { event: 'room_finished' },
+    { event: 'participant_left' },
+  ]
+  for (const body of endings) {
+    assert.equal(readCallEvent(body, 0).ended, true)
+  }
+  assert.equal(readCallEvent({ event: 'end', duration: '61.4', reason: 'silence' }, 0).seconds, 61)
+
+  await rig(async (r) => {
+    const call = await started(r)
+    const hook = (call.config.call_event_webhook as { webhook_url: string }).webhook_url
+    const path = new URL(hook).pathname
+    const secret = path.split('/').pop()
+    assert.equal((await r.call('/v1/voice/events/wrong-secret', { body: { event: 'ended' } })).status, 404)
+
+    await r.call(path, { body: { event: 'started' } })
+    assert.equal(r.events.seen.length, 0)
+    assert.equal((await call.tool('get_floor', {})).status, 200)
+
+    const ending = { event: 'call_ended', duration: 42, reason: 'user_hangup' }
+    assert.equal((await r.call(path, { body: ending })).status, 200)
+    assert.equal(r.events.seen.length, 1)
+    const sent = r.events.seen[0]
+    assert.equal(sent.path, '/agent-events')
+    assert.equal(sent.headers.get('Authorization'), `Bearer ${EVENTS_TOKEN}`)
+    assert.deepEqual(JSON.parse(sent.body), { callId: call.request.callId, seconds: 42, reason: 'user_hangup' })
+    assert.equal((await call.tool('get_floor', {})).status, 401) // the session is gone
+    assert.equal((await r.call(path, { body: { event: 'ended' } })).status, 404)
+
+    const text = r.lines.join('\n')
+    for (const secretText of [HK_KEY, CALL_TOKEN, EVENTS_TOKEN, call.secret, secret!, SECRET_INPUT]) {
+      assert.ok(!text.includes(secretText))
+    }
+    const parsed = r.lines.map((l) => JSON.parse(l))
+    assert.ok(parsed.some((l) => l.event === 'start' && l.call === call.request.callId))
+    assert.ok(parsed.some((l) => l.event === 'tool' && l.tool === 'get_floor' && typeof l.ms === 'number'))
+    assert.ok(parsed.some((l) => l.event === 'end'))
+  })
+})
+
+Deno.test('no log line holds a key, a token, an input value or a reply', async () => {
+  await rig(async (r) => {
+    const call = await started(r)
+    await call.tool('pause_session', { pc: SECRET_INPUT })
+    await call.tool('pause_session', { pc: 7 })
+    await call.tool('get_floor', {})
+    await call.tool('get_floor', {}, 'WRONG-SECRET-for-tests')
+    const text = r.lines.join('\n')
+    const never = [HK_KEY, CALL_TOKEN, EVENTS_TOKEN, call.secret, SECRET_INPUT, 'Pause PC', 'LIVEKIT-JWT']
+    never.push('WRONG-SECRET')
+    for (const bad of never) {
+      assert.ok(!text.includes(bad), bad)
+    }
+  })
+})
+
+Deno.test('/v1/voice/test lists the LLM providers; it needs the agent token', async () => {
+  await rig(async (r) => {
+    const body = { heykoala: { baseUrl: HK, apiKey: HK_KEY } }
+    assert.equal((await r.call('/v1/voice/test', { body })).status, 401)
+    const res = await r.call('/v1/voice/test', { headers: r.admin, body })
+    assert.deepEqual(await res.json(), { ok: true, llmProviders: ['bedrock', 'openrouter'] })
+    assert.equal(r.heykoala[0].path, '/providers?type=llm')
+    assert.equal(r.heykoala[0].headers.get('X-API-Key'), HK_KEY)
+  })
+  await rig(async (r) => {
+    const body = { heykoala: { baseUrl: HK, apiKey: HK_KEY } }
+    const res = await r.call('/v1/voice/test', { headers: r.admin, body })
+    assert.deepEqual(await res.json(), { ok: false, code: 'voice_failed', detail: '401' })
+  }, { heykoalaStatus: 401 })
+})
