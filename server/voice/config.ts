@@ -8,13 +8,16 @@ import type { Session } from './sessions.ts'
 export const GATEWAY_RULES =
   `confirm_action: after you have read an action back, call this with decision "yes" only when the person clearly said
 yes, and with "no" when they said no. If the result says tap_required, tell them to tap Confirm on their screen, and
-call it again with "yes" when they say they have.
+call it again with "yes" when they say they have. Call it only right after an action tool has read something back and
+the person has answered yes or no to that. Only ask the person to confirm what an action tool has just read back; never
+make up a confirmation question yourself. If no tool can do what was asked, say plainly that you can't do that yet and
+list what you can do in a few words.
 ask_pixel: for a question your other tools cannot answer directly (comparisons, several days, "why", anything needing
 more than one look-up), say "One moment" and call this with the person's whole question. Say its answer in your own
 words without changing any figure. Never use it to do an action.`
 
-/** The organisers' guide's baseline speech models, proved on a live call; used when the app sends none. */
-export const DEFAULT_STT = { provider: 'inference', config: { model: 'deepgram/nova-3', language: 'en' } }
+/** The organisers' guide's option 1 speech-to-text (Sarvam, Indian English); used when the app sends none. */
+export const DEFAULT_STT = { provider: 'sarvam', config: { model: 'saaras:v3', language: 'en-IN' } }
 export const DEFAULT_TTS = {
   provider: 'inference',
   config: { model: 'cartesia/sonic-3', voice: '95d51f79-c397-46f9-b49a-23763d3eaa2d', language: 'en' },

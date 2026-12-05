@@ -18,6 +18,7 @@ export interface Session {
   roomName: string | null
   toolCalls: number
   openProposal: Proposal | null
+  openedAt: number // when openProposal was set, in ms
   deepHistory: Message[]
   startedAt: number
   expiresAt: number
@@ -64,6 +65,7 @@ export class SessionStore {
       roomName: null,
       toolCalls: 0,
       openProposal: null,
+      openedAt: 0,
       deepHistory: [],
       startedAt: now,
       expiresAt: now + SESSION_MS,

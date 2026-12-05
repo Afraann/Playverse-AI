@@ -97,7 +97,23 @@ function messageOf(result: ToolResult): string {
   return typeof data?.message === 'string' ? data.message : ''
 }
 
+/** The app lets a proposal run out after 2 minutes; the gateway lets go a little sooner. */
+export const PROPOSAL_MS = 110_000
+
+/** Clears the open proposal and declines it to the app, best-effort. */
+async function dropProposal(session: Session): Promise<void> {
+  const old = session.openProposal
+  session.openProposal = null
+  if (!old) return
+  try {
+    await session.tools.confirm(old.id, false)
+  } catch {
+    // it expires on its own
+  }
+}
+
 async function confirmAction(session: Session, input: Record<string, unknown>): Promise<ToolOutcome> {
+  if (session.openProposal && Date.now() - session.openedAt > PROPOSAL_MS) await dropProposal(session)
   const proposal = session.openProposal
   if (!proposal) return refuse('nothing_open', SAY.nothingOpen)
   const decision = typeof input.decision === 'string' ? input.decision.trim().toLowerCase() : ''
@@ -187,6 +203,8 @@ export async function handleTool(session: Session, name: string, body: unknown):
   const validate = validatorFor(spec)
   if (!validate(input)) return refuse('bad_input', SAY.badInput)
 
+  if (name !== 'confirm_action') await dropProposal(session) // the person moved on: "yes" no longer refers to it
+
   const fixed = fixedHandlers[name]
   if (fixed && !session.listed.includes(spec)) return await fixed(session, input)
 
@@ -207,15 +225,9 @@ async function answerFor(session: Session, result: ToolResult): Promise<ToolOutc
 
 /** One open proposal per call: a new one declines the old one first. */
 async function remember(session: Session, proposal: Proposal): Promise<ToolOutcome> {
-  const old = session.openProposal
-  if (old) {
-    try {
-      await session.tools.confirm(old.id, false)
-    } catch {
-      // the old one expires on its own
-    }
-  }
+  await dropProposal(session)
   session.openProposal = proposal
+  session.openedAt = Date.now()
   return {
     answer: { ok: true, awaiting: proposal.spokenYes ? 'yes_or_no' : 'tap', say: proposal.summary },
     outcome: 'awaiting',

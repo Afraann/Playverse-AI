@@ -539,6 +539,35 @@ Deno.test('confirm_action: a second action declines the first, and yes confirms 
   })
 })
 
+Deno.test('confirm_action: a yes after the 2-minute window is nothing_open and never reaches the app as ok', async () => {
+  await rig(async (r) => {
+    const call = await started(r)
+    await call.tool('pause_session', { pc: 3 })
+    const real = Date.now
+    Date.now = () => real() + 111_000
+    try {
+      const late = await call.tool('confirm_action', { decision: 'yes' })
+      assert.equal(late.answer.code, 'nothing_open')
+    } finally {
+      Date.now = real
+    }
+    assert.ok(!confirmBodies(r).some((b) => b.ok))
+    assert.deepEqual(confirmBodies(r).map((b) => b.ok), [false]) // declined best-effort
+    assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.code, 'nothing_open') // cleared
+  })
+})
+
+Deno.test('a read tool after a proposal clears and declines it', async () => {
+  await rig(async (r) => {
+    const call = await started(r)
+    await call.tool('pause_session', { pc: 3 })
+    assert.equal((await call.tool('get_floor', {})).answer.ok, true)
+    assert.deepEqual(confirmBodies(r).map((b) => b.ok), [false])
+    assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.code, 'nothing_open')
+    assert.ok(!confirmBodies(r).some((b) => b.ok))
+  })
+})
+
 // ask_pixel: the deep brain is a scripted model behind a stubbed fetch.
 
 const LLM = 'https://llm.example.test'
