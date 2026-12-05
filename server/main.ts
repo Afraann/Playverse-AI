@@ -636,6 +636,7 @@ export function parseTurnRequest(body: unknown): TurnRequest | null {
       const reply = replies[key]
       if (!isText(reply) || reply.length > 300) return null
     }
+    if (replies.pressure !== undefined && (!isText(replies.pressure) || replies.pressure.length > 300)) return null
     if (guard.context !== undefined && (!Number.isInteger(guard.context) || (guard.context as number) < 0 || (guard.context as number) > 10)) return null
   }
   return body as unknown as TurnRequest

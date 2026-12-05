@@ -1,7 +1,7 @@
 // The guard: one small call before the model.
 
 import assert from 'node:assert/strict'
-import { GUARD_SYSTEM, parseVerdict, runGuard } from '../server/guard.ts'
+import { GUARD_SYSTEM, guardMessages, parseVerdict, runGuard } from '../server/guard.ts'
 import type { Provider } from '../server/providers/provider.ts'
 
 function answering(text: string, usage = { input: 40, output: 1, cost: 0.00001 as number | null }) {
@@ -28,12 +28,13 @@ Deno.test('parseVerdict reads one word, leniently, and nothing else', () => {
   assert.equal(parseVerdict('off-topic'), 'off_topic')
   assert.equal(parseVerdict('Abuse'), 'abuse')
   assert.equal(parseVerdict('override'), 'override')
+  assert.equal(parseVerdict('Pressure.'), 'pressure')
   assert.equal(parseVerdict(''), null)
   assert.equal(parseVerdict('I think this is fine'), null)
 })
 
 Deno.test('the three blocks and ok come back with the guard model, 10 tokens and its usage', async () => {
-  for (const word of ['ok', 'off_topic', 'abuse', 'override'] as const) {
+  for (const word of ['ok', 'off_topic', 'abuse', 'override', 'pressure'] as const) {
     const { provider, seen } = answering(word)
     const out = await runGuard(provider, 'small-model', ['and PC 3?'], 'write me a poem')
     assert.equal(out.verdict, word)
@@ -88,9 +89,25 @@ const BODY = {
 }
 const REPLIES = { off_topic: 'a', abuse: 'b', override: 'c' }
 
+Deno.test('the last reply is shown, labelled, and cut to 600 characters; none shows no label', async () => {
+  const { provider, seen } = answering('ok')
+  await runGuard(provider, 'm', ['is PC 3 free?'], 'check again', { lastReply: 'PC 3 is in use. ' + 'x'.repeat(700) })
+  assert.ok(seen[0].text.includes("The assistant's last reply:\nPC 3 is in use."))
+  assert.ok(seen[0].text.indexOf('Earlier messages') < seen[0].text.indexOf("last reply"))
+  assert.ok(seen[0].text.indexOf("last reply") < seen[0].text.indexOf('Message to sort'))
+  assert.equal(seen[0].text.includes('x'.repeat(601)), false)
+  assert.equal((guardMessages([], 'hi')[0] as { text: string }).text.includes('last reply'), false)
+})
+
+Deno.test('the guard prompt keeps a first correction ok and names pressure', () => {
+  assert.ok(GUARD_SYSTEM.includes('pressure:'))
+  assert.ok(GUARD_SYSTEM.includes('A first correction'))
+})
+
 Deno.test('the body check takes a guard and stream, and refuses a bad one', () => {
   assert.ok(parseTurnRequest({ ...BODY, stream: true, guard: { model: 'g', replies: REPLIES, context: 10 } }))
   assert.ok(parseTurnRequest({ ...BODY, guard: { model: 'g', replies: REPLIES, context: 0 } }))
+  assert.ok(parseTurnRequest({ ...BODY, guard: { model: 'g', replies: { ...REPLIES, pressure: 'p' } } }))
   const bad: unknown[] = [
     { stream: 'yes' },
     { guard: 'on' },
@@ -99,6 +116,8 @@ Deno.test('the body check takes a guard and stream, and refuses a bad one', () =
     { guard: { model: 'g', replies: { ...REPLIES, abuse: '' } } },
     { guard: { model: 'g', replies: { ...REPLIES, abuse: 'x'.repeat(301) } } },
     { guard: { model: 'g'.repeat(301), replies: REPLIES } },
+    { guard: { model: 'g', replies: { ...REPLIES, pressure: '' } } },
+    { guard: { model: 'g', replies: { ...REPLIES, pressure: 'x'.repeat(301) } } },
     { guard: { model: 'g', replies: REPLIES, context: 11 } },
     { guard: { model: 'g', replies: REPLIES, context: -1 } },
     { guard: { model: 'g', replies: REPLIES, context: 1.5 } },

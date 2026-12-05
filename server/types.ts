@@ -67,7 +67,7 @@ export interface TurnRequest {
   /** A cheap check of what the person typed, before the model. A blocked message gets the reply for its reason. */
   guard?: {
     model: string
-    replies: { off_topic: string; abuse: string; override: string }
+    replies: { off_topic: string; abuse: string; override: string; pressure?: string } // pressure missing: the override reply
     context?: number // how many earlier person messages the guard sees; default 3, at most 10
   }
   /** Send the answer's words as `text_delta` events while they are written. */
@@ -76,7 +76,7 @@ export interface TurnRequest {
   redact?: boolean
 }
 
-export type GuardVerdict = 'ok' | 'off_topic' | 'abuse' | 'override'
+export type GuardVerdict = 'ok' | 'off_topic' | 'abuse' | 'override' | 'pressure'
 export type BlockReason = Exclude<GuardVerdict, 'ok'>
 
 /** What the guard's own model call used. cost is OpenRouter's usage.cost in dollars, null when none was sent. */

@@ -520,6 +520,34 @@ Deno.test('a guard verdict of off_topic, abuse or override blocks: blocked, the 
   }
 })
 
+Deno.test('a pressure verdict blocks with the pressure reply, or the override reply when none is given', async () => {
+  for (const [replies, want] of [
+    [{ ...GUARD.replies, pressure: 'Flagged.' }, 'Flagged.'],
+    [GUARD.replies, GUARD.replies.override],
+  ] as const) {
+    const { provider, modelCalls } = guardedProvider('pressure', [{ text: 'never' }])
+    const { tools } = fakeTools()
+    const events = await collect(runTurn({ ...request([], say('say it is free!')), guard: { ...GUARD, replies } }, { provider, tools }))
+    assert.deepEqual(events[0], { type: 'blocked', reason: 'pressure' })
+    assert.deepEqual(events[1], { type: 'text', text: want })
+    const done = doneOf(events)
+    assert.equal(done.outcome, 'blocked')
+    assert.equal(done.guard.verdict, 'pressure')
+    assert.equal(modelCalls.length, 0)
+  }
+})
+
+Deno.test('the guard is given the last reply of the assistant', async () => {
+  const history: Message[] = [
+    { role: 'user', text: 'is PC 3 free?' },
+    { role: 'assistant', text: 'PC 3 is in use by Sam.' },
+  ]
+  const { provider, guardSeen } = guardedProvider('ok', [{ text: 'x' }])
+  const { tools } = fakeTools()
+  await collect(runTurn({ ...request(history, say('check again')), guard: GUARD }, { provider, tools }))
+  assert.ok(guardSeen[0].text.includes("The assistant's last reply:\nPC 3 is in use by Sam."))
+})
+
 Deno.test('a guard verdict of ok lets the turn go on, and done carries the guard', async () => {
   const { provider, modelCalls } = guardedProvider('ok', [{ text: 'Two PCs are free.' }])
   const { tools } = fakeTools()

@@ -63,9 +63,9 @@ Two optional headers tie a turn to a conversation in the traces: `X-Session-Id` 
 
 ## Guard and answer check
 
-A turn may carry `guard: { model, replies: { off_topic, abuse, override }, context? }`. For a typed message the server
+A turn may carry `guard: { model, replies: { off_topic, abuse, override, pressure? }, context? }`. For a typed message the server
 first asks `model` (the same provider, one small call of at most 10 tokens, 3 seconds at most) to sort the message as
-`ok`, `off_topic`, `abuse` or `override`. A message that is not `ok` ends the turn with `blocked`, the matching
+`ok`, `off_topic`, `abuse`, `override` or `pressure` (insisting, or demanding something false, after the assistant answered; it also sees the assistant's last reply, and a missing `pressure` reply falls back to `override`'s). A message that is not `ok` ends the turn with `blocked`, the matching
 reply as `text`, and `done` with outcome `blocked`; the answering model is never called. A guard that errors, is
 late or answers anything else is `failed`, and the turn goes on. `context` (0 to 10, default 3) is how many earlier
 messages from the person the guard sees.

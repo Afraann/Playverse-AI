@@ -83,15 +83,17 @@ export async function* runTurn(request: TurnRequest, deps: LoopDeps): AsyncGener
   if (request.guard && request.input.kind === 'say') {
     const keep = Math.min(10, Math.max(0, request.guard.context ?? 3))
     const earlier = history.slice(0, -1).filter((m) => m.role === 'user').map((m) => (m as { text: string }).text)
+    const lastAssistantText = [...history.slice(0, -1)].reverse().find((m) => m.role === 'assistant' && m.text.trim() !== '') as { text: string } | undefined
     guard = await runGuard(
       deps.guardProvider ?? deps.provider,
       request.guard.model,
       keep > 0 ? earlier.slice(-keep) : [],
       request.input.text,
-      { now: () => performance.now() },
+      { now: () => performance.now(), lastReply: lastAssistantText?.text },
     )
-    if (guard.verdict === 'off_topic' || guard.verdict === 'abuse' || guard.verdict === 'override') {
-      const reply = request.guard.replies[guard.verdict]
+    if (guard.verdict === 'off_topic' || guard.verdict === 'abuse' || guard.verdict === 'override' || guard.verdict === 'pressure') {
+      const replies = request.guard.replies
+      const reply = guard.verdict === 'pressure' ? replies.pressure ?? replies.override : replies[guard.verdict]
       history.push({ role: 'assistant', text: reply })
       yield { type: 'blocked', reason: guard.verdict }
       yield { type: 'text', text: reply }
