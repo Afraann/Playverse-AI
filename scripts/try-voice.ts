@@ -8,7 +8,7 @@
 
 const WORKER = 'https://worker.heykoala.ai'
 // The organisers' 6-page guide, option 1 of each (the known-good baseline).
-const DEFAULT_LLM = '{"provider":"bedrock","config":{"model":"global.anthropic.claude-haiku-4-5-20251001-v1:0","temperature":0.4}}'
+const DEFAULT_LLM = '{"provider":"inference","config":{"model":"openai/gpt-5.4-mini","temperature":0.4}}'
 const DEFAULT_STT = '{"provider":"sarvam","config":{"model":"saaras:v3","language":"en-IN"}}'
 const DEFAULT_TTS =
   '{"provider":"inference","config":{"model":"cartesia/sonic-3","voice":"95d51f79-c397-46f9-b49a-23763d3eaa2d","language":"en"}}'

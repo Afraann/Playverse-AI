@@ -352,7 +352,7 @@ Deno.test('config: unknown keys are dropped, a section that cannot run gets the 
           backgroundSound: false,
           maxCallSeconds: 300,
           maxSilenceSeconds: 30,
-          llm: { provider: 'bedrock', config: { model: 'global.anthropic.claude-haiku-4-5-20251001-v1:0' } },
+          llm: { provider: 'inference', config: { model: 'openai/gpt-5.4-mini' } },
           ...voice,
         },
       },

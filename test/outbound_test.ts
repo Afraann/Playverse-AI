@@ -142,7 +142,7 @@ Deno.test('a job is placed: the /call body, the config by its secret, the same a
     assert.equal(first.max_call_duration, 90)
     assert.equal(first.max_silence_seconds, 10)
     assert.equal(first.thinking_sound, false)
-    assert.equal(first.llm_config.provider, 'bedrock')
+    assert.equal(first.llm_config.provider, 'inference')
     assert.deepEqual(first.metadata, { call: job.callId })
     assert.ok(first.call_event_webhook.webhook_url.startsWith(`${PUBLIC_URL}/v1/voice/outbound-events/`))
     assert.deepEqual(await (await r.call(webhook)).json(), first)
