@@ -259,13 +259,23 @@ export function makeServer(options: ServerOptions): Server {
     if (!publicUrl || !lineUrl || !tokenDigest) return refuse('not_set_up')
     try {
       const body = await readBody(req)
-      if (!isRecord(body) || !isText(body.room_name) || !isString(body.phone_number)) return refuse('bad_request')
+      if (!isRecord(body) || !isText(body.room_name)) return refuse('bad_request')
+      const roomName = body.room_name
+      // HeyKoala may ask again for the same call: the same answer, and no second call record at the app.
+      const kept = sessions.lineAnswer(roomName)
+      if (kept) {
+        logVoice({ event: 'line', outcome: 'replayed' })
+        return json(kept)
+      }
+      // The caller's number may come as phone_number or from_number; a withheld one ("unknown") has no digits and
+      // is sent as empty, so the app answers it as a member of the public.
+      const caller = [body.phone_number, body.from_number].find((v) => typeof v === 'string' && /\d/.test(v))
       const res = await fetch(lineUrl, {
         method: 'POST',
         redirect: 'error',
         signal: AbortSignal.timeout(5000),
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ roomName: body.room_name, phoneNumber: body.phone_number }),
+        body: JSON.stringify({ roomName, phoneNumber: caller ?? '' }),
       })
       if (!res.ok) {
         await res.body?.cancel().catch(() => {})
@@ -284,9 +294,12 @@ export function makeServer(options: ServerOptions): Server {
       if ('error' in opened) return refuse(opened.error)
       const session = opened.session
       session.configured = true
-      session.roomName = body.room_name
-      const config = buildConfig(session, publicUrl)
-      logVoice({ event: 'line', call: session.callId, outcome: 'ok' })
+      session.roomName = roomName
+      const notes: string[] = []
+      const config = buildConfig(session, publicUrl, notes)
+      session.config = config
+      sessions.rememberLine(roomName, config)
+      logVoice({ event: 'line', call: session.callId, outcome: 'ok', ...(notes.length > 0 && { notes }) })
       return json(config)
     } catch {
       return refuse('failed')
@@ -328,14 +341,27 @@ export function makeServer(options: ServerOptions): Server {
       const body = await readBody(req)
       const metadata = isRecord(body) ? parseMetadata(body.metadata) : null
       const session = typeof metadata?.call === 'string' ? sessions.get(metadata.call) : null
-      if (!session || session.configured || !publicUrl) {
+      const roomName = isRecord(body) && isText(body.room_name) ? body.room_name : null
+      if (!session || !publicUrl) {
         logVoice({ event: 'config', outcome: 'refused' })
         return json(REFUSED)
       }
-      session.configured = true // once: a second request for this call is refused
-      session.roomName = isRecord(body) && typeof body.room_name === 'string' ? body.room_name : null
-      const config = buildConfig(session, publicUrl)
-      logVoice({ event: 'config', call: session.callId, outcome: 'ok' })
+      if (session.configured) {
+        // HeyKoala retrying for the same room gets the same answer, word for word; refusing it would end the call.
+        // Any other request for this call (another room, or none named) is refused.
+        if (session.config && roomName !== null && roomName === session.roomName) {
+          logVoice({ event: 'config', call: session.callId, outcome: 'replayed' })
+          return json(session.config)
+        }
+        logVoice({ event: 'config', call: session.callId, outcome: 'refused' })
+        return json(REFUSED)
+      }
+      session.configured = true
+      session.roomName = roomName
+      const notes: string[] = []
+      const config = buildConfig(session, publicUrl, notes)
+      session.config = config
+      logVoice({ event: 'config', call: session.callId, outcome: 'ok', ...(notes.length > 0 && { notes }) })
       return json(config)
     } catch {
       logVoice({ event: 'config', outcome: 'refused' })
@@ -356,11 +382,14 @@ export function makeServer(options: ServerOptions): Server {
 
   async function voiceEvent(req: Request, secret: string): Promise<Response> {
     const session = sessions.byEventSecret(secret)
-    if (!session) return failure('not_found', 404)
+    if (!session) {
+      // A repeat of an end already handled is acknowledged, so HeyKoala does not keep sending it.
+      return sessions.endedRecently(secret) ? json({ ok: true, duplicate: true }) : failure('not_found', 404)
+    }
     const event = readCallEvent(await readBody(req), Date.now() - session.startedAt)
     if (!event.ended) return json({ ok: true })
 
-    sessions.drop(session.callId)
+    sessions.end(session)
     let outcome = 'ended'
     const events = session.request.events
     if (events) {
@@ -460,18 +489,35 @@ function parseMetadata(value: unknown): Record<string, unknown> | null {
 }
 
 const ENDED = /(^|[^a-z])end|complete|hangup|hang_up|disconnect|finish/
+/** Events that end a call: the room closing, or a call that never connected. */
+const END_EVENTS = ['room_finished', 'busy', 'no_answer']
+/** Events that never end one, whatever their name contains: egress_ended (the recording) comes before room_finished. */
+const NOT_END_EVENTS = /^(room_started|participant_joined|participant_left|egress_)/
 
 /**
  * A call update: whether it says the call ended, how long it lasted and why. K0 showed room_finished carries
- * call_duration_seconds (and a recording and transcript link, which are never read); a participant leaving is not the
- * end. Seconds come from call_duration_seconds, seconds, duration or call_duration; the reason from reason, status or event.
+ * call_duration_seconds (and a recording and transcript link, which are never read); a participant leaving, and the
+ * recording finishing (egress_ended), are not the end. An update with no event name is read by its words (an older
+ * shape). Seconds come from the first of call_duration_seconds, duration_seconds, room_duration_seconds, duration,
+ * seconds and call_duration that holds a number; the reason from reason, status or event.
  */
 export function readCallEvent(body: unknown, elapsedMs: number): { ended: boolean; seconds: number; reason: string } {
   const data = isRecord(body) ? (isRecord(body.data) ? { ...body, ...body.data } : body) : {}
   const text = (key: string) => typeof data[key] === 'string' ? (data[key] as string).toLowerCase() : ''
-  const ended = ['status', 'event', 'type', 'reason'].some((key) => ENDED.test(text(key)))
+  const name = text('event') || text('type')
+  const ended = END_EVENTS.includes(name) ||
+    (!NOT_END_EVENTS.test(name) && ['status', 'event', 'type', 'reason'].some((key) => ENDED.test(text(key))))
   let seconds = Math.round(elapsedMs / 1000) // the gateway's own clock, when the update has no figure
-  for (const key of ['call_duration_seconds', 'seconds', 'duration', 'call_duration']) {
+  for (
+    const key of [
+      'call_duration_seconds',
+      'duration_seconds',
+      'room_duration_seconds',
+      'duration',
+      'seconds',
+      'call_duration',
+    ]
+  ) {
     const n = Number(data[key])
     if (data[key] !== undefined && data[key] !== null && data[key] !== '' && Number.isFinite(n) && n >= 0) {
       seconds = Math.round(n)

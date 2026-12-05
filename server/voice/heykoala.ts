@@ -1,5 +1,5 @@
-// HeyKoala's worker, as the gateway uses it: start a web call, list the model providers. The key is sent in the
-// `X-API-Key` header and appears nowhere else: not in an error, not in a log line.
+// HeyKoala's worker, as the gateway uses it: start a web call, list the model providers, connect and remove a phone
+// number. The key is sent in the `X-API-Key` header and appears nowhere else: not in an error, not in a log line.
 
 export interface HeyKoalaAccess {
   baseUrl: string
@@ -94,16 +94,44 @@ export async function listProviders(access: HeyKoalaAccess, timeoutMs = TIMEOUT_
 const INBOUND_TIMEOUT_MS = 15000
 export const INBOUND_PROVIDERS = ['plivo', 'twilio', 'telnyx', 'piopiy-unlimited', 'piopiy-perminute']
 
-/** HeyKoala's own words for a refusal: its `detail` or `message`, short, with the key struck out if it was echoed. */
-async function refusal(res: Response, apiKey: string): Promise<VoiceError> {
-  let text = ''
+/** HeyKoala's own words for a refusal, as text: its `detail` or `message`, else the body's start (a 5xx may be HTML). */
+async function refusalText(res: Response, apiKey: string): Promise<string> {
+  let raw = ''
   try {
-    const body = await res.json() as Record<string, unknown> | null
+    raw = await res.text()
+  } catch { /* no body */ }
+  let text = raw
+  try {
+    const body = JSON.parse(raw) as Record<string, unknown> | null
     const said = body?.detail ?? body?.message
-    text = typeof said === 'string' ? said : ''
-  } catch { /* no message */ }
-  if (apiKey) text = text.replaceAll(apiKey, '[key]')
+    if (typeof said === 'string') text = said
+  } catch { /* not JSON: keep the text */ }
+  return apiKey ? text.replaceAll(apiKey, '[key]') : text
+}
+
+/** A refusal with HeyKoala's words, short. A number HeyKoala already holds is said plainly, with its trunk's id. */
+async function refusal(res: Response, apiKey: string): Promise<VoiceError> {
+  const text = await refusalText(res, apiKey)
+  if (/conflicting inbound sip trunk/i.test(text)) {
+    // The id may come backslash-escaped inside JSON text, so the match is not anchored.
+    const trunk = text.match(/(ST_[A-Za-z0-9]+)/)?.[1]
+    return new VoiceError(
+      res.status,
+      `already_registered: this number is already connected at HeyKoala${trunk ? ` under trunk ${trunk}` : ''}. ` +
+        'Remove that connection first (it needs its dispatch rule id), or ask the organisers to remove it.',
+    )
+  }
   return new VoiceError(res.status, text.slice(0, 200))
+}
+
+/** Settings that belong to the number, not to a call: HeyKoala keeps them in the number's dispatch rule. */
+export const LINE_SETTINGS = {
+  // Krisp's voice isolation, tuned for phone callers: removes a café's noise and other voices nearby.
+  noise_cancellation: true,
+  noise_cancellation_provider: 'krisp_viva',
+  noise_cancellation_level: 75,
+  // "This call may be recorded…" before the greeting: HeyKoala records calls (room_finished carries the links).
+  recording_disclosure: true,
 }
 
 async function inbound(access: HeyKoalaAccess, method: string, path: string, body?: unknown): Promise<Response> {
@@ -120,17 +148,29 @@ async function inbound(access: HeyKoalaAccess, method: string, path: string, bod
   }
 }
 
-/** DELETE /inbound/{trunk}/{rule}: a number that is already gone (404) counts as removed. */
+/**
+ * DELETE /inbound/{trunk}/{rule}: a number that is already gone (404) counts as removed, and so does a 500 saying
+ * the dispatch rule is not found or does not exist (the rule was gone; the trunk is still removed).
+ */
 export async function removeInbound(access: HeyKoalaAccess, trunkId: string, ruleId: string): Promise<void> {
   const res = await inbound(access, 'DELETE', `/inbound/${encodeURIComponent(trunkId)}/${encodeURIComponent(ruleId)}`)
   if (res.ok || res.status === 404) {
     await res.body?.cancel().catch(() => {})
     return
   }
+  if (res.status === 500) {
+    const text = (await refusalText(res, access.apiKey)).toLowerCase()
+    if (text.includes('dispatch rule') && (text.includes('not found') || text.includes('does not exist'))) return
+    throw new VoiceError(500, text.slice(0, 200))
+  }
   throw await refusal(res, access.apiKey)
 }
 
-/** POST /inbound/configure: points a phone number at the webhook; keep both ids to change or remove it later. */
+/**
+ * POST /inbound/configure: points a phone number at the webhook; keep both ids to change or remove it later. Each
+ * call makes a new SIP trunk, so it is never called for a number HeyKoala already holds (that is refused as
+ * `already_registered`): remove the old connection first.
+ */
 export async function configureInbound(
   access: HeyKoalaAccess,
   phoneNumber: string,
@@ -141,6 +181,7 @@ export async function configureInbound(
     phone_number: phoneNumber,
     webhook_url: webhookUrl,
     provider,
+    ...LINE_SETTINGS,
   })
   if (res.status !== 200 && res.status !== 201) throw await refusal(res, access.apiKey)
   let body: { sip_trunk_id?: unknown; dispatch_rule_id?: unknown } | null = null
