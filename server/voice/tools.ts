@@ -17,6 +17,7 @@ const SAY = {
   nothingOpen: 'There is nothing waiting to be confirmed.',
   cancelled: 'Cancelled.',
   tap: 'Please tap Confirm on your screen.',
+  tooSoon: 'Read the question to the person and wait for their answer before you confirm.',
   noAnswer: "I couldn't work that out. Try asking in a simpler way.",
 }
 
@@ -100,6 +101,9 @@ function messageOf(result: ToolResult): string {
 /** The app lets a proposal run out after 2 minutes; the gateway lets go a little sooner. */
 export const PROPOSAL_MS = 110_000
 
+/** The least time between a proposal and a "yes": the question is read out and the person answers. */
+export const MIN_ANSWER_MS = 2000
+
 /** Clears the open proposal and declines it to the app, best-effort. */
 async function dropProposal(session: Session): Promise<void> {
   const old = session.openProposal
@@ -118,6 +122,8 @@ async function confirmAction(session: Session, input: Record<string, unknown>): 
   if (!proposal) return refuse('nothing_open', SAY.nothingOpen)
   const decision = typeof input.decision === 'string' ? input.decision.trim().toLowerCase() : ''
   if (decision !== 'yes' && decision !== 'no') return refuse('bad_input', SAY.badInput)
+  // A real yes cannot come this fast: the proposal stays open and the model is told to ask the person first.
+  if (decision === 'yes' && Date.now() - session.openedAt < MIN_ANSWER_MS) return refuse('too_soon', SAY.tooSoon)
 
   let result: ToolResult
   try {
@@ -194,6 +200,8 @@ export const fixedHandlers: Record<string, FixedHandler> = {
 }
 
 export async function handleTool(session: Session, name: string, body: unknown): Promise<ToolOutcome> {
+  // Any other call means the person moved on, even one refused below: "yes" no longer refers to the old proposal.
+  if (name !== 'confirm_action') await dropProposal(session)
   const spec = session.specs.find((candidate) => candidate.name === name)
   if (!spec) return refuse('unknown_tool', SAY.unknown)
   if (session.toolCalls >= (session.request.limits?.toolCalls ?? DEFAULT_TOOL_CALLS)) return refuse('limit', SAY.limit)
@@ -202,8 +210,6 @@ export async function handleTool(session: Session, name: string, body: unknown):
   const input = coerce(spec, unwrap(body, spec))
   const validate = validatorFor(spec)
   if (!validate(input)) return refuse('bad_input', SAY.badInput)
-
-  if (name !== 'confirm_action') await dropProposal(session) // the person moved on: "yes" no longer refers to it
 
   const fixed = fixedHandlers[name]
   if (fixed && !session.listed.includes(spec)) return await fixed(session, input)

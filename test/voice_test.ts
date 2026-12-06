@@ -3,9 +3,9 @@
 
 import assert from 'node:assert/strict'
 import { makeServer, readCallEvent } from '../server/main.ts'
-import { buildConfig, chooseTools, DEFAULT_TTS } from '../server/voice/config.ts'
+import { buildConfig, chooseTools, DEFAULT_TTS, GATEWAY_RULES } from '../server/voice/config.ts'
 import type { Session } from '../server/voice/sessions.ts'
-import { coerce, fixedHandlers, unwrap } from '../server/voice/tools.ts'
+import { coerce, fixedHandlers, MIN_ANSWER_MS, unwrap } from '../server/voice/tools.ts'
 import type { ToolSpec, VoiceStartRequest } from '../server/types.ts'
 import { handler as fakeTools, SPECS } from './fake-tools.ts'
 
@@ -636,107 +636,197 @@ Deno.test('/v1/voice/test lists the LLM providers; it needs the agent token', as
 const confirmBodies = (r: Rig) =>
   r.tools.seen.filter((s) => s.path === '/_confirm').map((s) => JSON.parse(s.body) as { proposalId: string; ok: boolean })
 
+/** Runs `body` with a clock it can move forward, so no test waits for real time. */
+async function withClock(body: (skip: (ms: number) => void) => Promise<void>) {
+  const real = Date.now
+  let offset = 0
+  Date.now = () => real() + offset
+  try {
+    await body((ms) => offset += ms)
+  } finally {
+    Date.now = real
+  }
+}
+
 Deno.test('confirm_action: nothing open, a bad decision, no, and yes', async () => {
   await rig(async (r) => {
-    const call = await started(r)
-    assert.deepEqual((await call.tool('confirm_action', { decision: 'yes' })).answer, {
-      ok: false,
-      code: 'nothing_open',
-      say: 'There is nothing waiting to be confirmed.',
+    await withClock(async (skip) => {
+      const call = await started(r)
+      assert.deepEqual((await call.tool('confirm_action', { decision: 'yes' })).answer, {
+        ok: false,
+        code: 'nothing_open',
+        say: 'There is nothing waiting to be confirmed.',
+      })
+      assert.equal(confirmBodies(r).length, 0)
+
+      await call.tool('pause_session', { pc: 3 })
+      assert.equal((await call.tool('confirm_action', { decision: 'maybe' })).answer.code, 'bad_input')
+      assert.equal((await call.tool('confirm_action', { decision: '' })).answer.code, 'bad_input')
+      assert.equal(confirmBodies(r).length, 0) // still open
+
+      assert.deepEqual((await call.tool('confirm_action', { decision: ' No ' })).answer, { ok: true, say: 'Cancelled.' })
+      assert.deepEqual(confirmBodies(r).map((b) => b.ok), [false])
+      assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.code, 'nothing_open') // cleared
+
+      await call.tool('pause_session', { pc: 4 })
+      skip(MIN_ANSWER_MS)
+      assert.deepEqual((await call.tool('confirm_action', { decision: 'YES' })).answer, {
+        ok: true,
+        say: 'Done: Pause PC 4',
+      })
+      assert.deepEqual(confirmBodies(r).map((b) => b.ok), [false, true])
+      assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.code, 'nothing_open') // once only
     })
-    assert.equal(confirmBodies(r).length, 0)
+  })
+})
 
-    await call.tool('pause_session', { pc: 3 })
-    assert.equal((await call.tool('confirm_action', { decision: 'maybe' })).answer.code, 'bad_input')
-    assert.equal((await call.tool('confirm_action', { decision: '' })).answer.code, 'bad_input')
-    assert.equal(confirmBodies(r).length, 0) // still open
+Deno.test('confirm_action: a yes right after the proposal is too_soon and keeps it; a no is never delayed', async () => {
+  await rig(async (r) => {
+    await withClock(async (skip) => {
+      const call = await started(r)
+      await call.tool('pause_session', { pc: 3 })
+      const tooSoon = {
+        ok: false,
+        code: 'too_soon',
+        say: 'Read the question to the person and wait for their answer before you confirm.',
+      }
+      assert.deepEqual((await call.tool('confirm_action', { decision: 'yes' })).answer, tooSoon)
+      skip(MIN_ANSWER_MS - 1)
+      assert.deepEqual((await call.tool('confirm_action', { decision: 'yes' })).answer, tooSoon)
+      assert.equal(confirmBodies(r).length, 0) // nothing confirmed, nothing declined
 
-    assert.deepEqual((await call.tool('confirm_action', { decision: ' No ' })).answer, { ok: true, say: 'Cancelled.' })
-    assert.deepEqual(confirmBodies(r).map((b) => b.ok), [false])
-    assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.code, 'nothing_open') // cleared
+      skip(1) // now it has been long enough, and the same proposal is still open
+      assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.say, 'Done: Pause PC 3')
+      assert.deepEqual(confirmBodies(r).map((b) => b.ok), [true])
 
-    await call.tool('pause_session', { pc: 4 })
-    assert.deepEqual((await call.tool('confirm_action', { decision: 'YES' })).answer, { ok: true, say: 'Done: Pause PC 4' })
-    assert.deepEqual(confirmBodies(r).map((b) => b.ok), [false, true])
-    assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.code, 'nothing_open') // once only
+      await call.tool('pause_session', { pc: 4 })
+      assert.deepEqual((await call.tool('confirm_action', { decision: 'no' })).answer, { ok: true, say: 'Cancelled.' })
+    })
   })
 })
 
 Deno.test('confirm_action: a tap is required and the proposal stays; another failure is said and clears it', async () => {
   await rig(async (r) => {
-    const call = await started(r)
-    await call.tool('record_expense', { amount: 120, note: 'tea' })
-    const tapRequired = {
-      ok: false,
-      code: 'tap_required',
-      say: 'Please tap Confirm on your screen.',
-    }
-    assert.deepEqual((await call.tool('confirm_action', { decision: 'yes' })).answer, tapRequired)
-    assert.deepEqual((await call.tool('confirm_action', { decision: 'yes' })).answer, tapRequired) // kept
-    const proposalId = confirmBodies(r)[0].proposalId
-    const tapped = await fetch(`${r.tools.origin}/_tap/${proposalId}`, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer t' },
-    })
-    assert.equal(tapped.status, 200)
-    assert.deepEqual((await call.tool('confirm_action', { decision: 'yes' })).answer, {
-      ok: true,
-      say: 'Done: Record Rs 120 for tea',
-    })
+    await withClock(async (skip) => {
+      const call = await started(r)
+      await call.tool('record_expense', { amount: 120, note: 'tea' })
+      skip(MIN_ANSWER_MS)
+      const tapRequired = {
+        ok: false,
+        code: 'tap_required',
+        say: 'Please tap Confirm on your screen.',
+      }
+      assert.deepEqual((await call.tool('confirm_action', { decision: 'yes' })).answer, tapRequired)
+      assert.deepEqual((await call.tool('confirm_action', { decision: 'yes' })).answer, tapRequired) // kept
+      const proposalId = confirmBodies(r)[0].proposalId
+      const tapped = await fetch(`${r.tools.origin}/_tap/${proposalId}`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer t' },
+      })
+      assert.equal(tapped.status, 200)
+      assert.deepEqual((await call.tool('confirm_action', { decision: 'yes' })).answer, {
+        ok: true,
+        say: 'Done: Record Rs 120 for tea',
+      })
 
-    // Any other answer from the app is said, and the proposal is cleared.
-    await call.tool('pause_session', { pc: 2 })
-    await r.tools.close()
-    assert.deepEqual((await call.tool('confirm_action', { decision: 'yes' })).answer, {
-      ok: false,
-      code: 'tool_failed',
-      say: 'The tool did not answer',
+      // Any other answer from the app is said, and the proposal is cleared.
+      await call.tool('pause_session', { pc: 2 })
+      skip(MIN_ANSWER_MS)
+      await r.tools.close()
+      assert.deepEqual((await call.tool('confirm_action', { decision: 'yes' })).answer, {
+        ok: false,
+        code: 'tool_failed',
+        say: 'The tool did not answer',
+      })
+      assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.code, 'nothing_open')
     })
-    assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.code, 'nothing_open')
   })
 })
 
 Deno.test('confirm_action: a second action declines the first, and yes confirms only the second', async () => {
   await rig(async (r) => {
-    const call = await started(r)
-    await call.tool('pause_session', { pc: 3 })
-    await call.tool('pause_session', { pc: 5 })
-    const before = confirmBodies(r)
-    assert.deepEqual(before.map((b) => b.ok), [false])
-    assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.say, 'Done: Pause PC 5')
-    const all = confirmBodies(r)
-    assert.deepEqual(all.map((b) => b.ok), [false, true])
-    assert.notEqual(all[0].proposalId, all[1].proposalId)
+    await withClock(async (skip) => {
+      const call = await started(r)
+      await call.tool('pause_session', { pc: 3 })
+      skip(MIN_ANSWER_MS)
+      await call.tool('pause_session', { pc: 5 })
+      const before = confirmBodies(r)
+      assert.deepEqual(before.map((b) => b.ok), [false])
+      skip(MIN_ANSWER_MS) // the clock restarts with the new proposal
+      assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.say, 'Done: Pause PC 5')
+      const all = confirmBodies(r)
+      assert.deepEqual(all.map((b) => b.ok), [false, true])
+      assert.notEqual(all[0].proposalId, all[1].proposalId)
+    })
   })
 })
 
 Deno.test('confirm_action: a yes after the 2-minute window is nothing_open and never reaches the app as ok', async () => {
   await rig(async (r) => {
-    const call = await started(r)
-    await call.tool('pause_session', { pc: 3 })
-    const real = Date.now
-    Date.now = () => real() + 111_000
-    try {
+    await withClock(async (skip) => {
+      const call = await started(r)
+      await call.tool('pause_session', { pc: 3 })
+      skip(111_000)
       const late = await call.tool('confirm_action', { decision: 'yes' })
       assert.equal(late.answer.code, 'nothing_open')
-    } finally {
-      Date.now = real
-    }
-    assert.ok(!confirmBodies(r).some((b) => b.ok))
-    assert.deepEqual(confirmBodies(r).map((b) => b.ok), [false]) // declined best-effort
-    assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.code, 'nothing_open') // cleared
+      assert.ok(!confirmBodies(r).some((b) => b.ok))
+      assert.deepEqual(confirmBodies(r).map((b) => b.ok), [false]) // declined best-effort
+      assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.code, 'nothing_open') // cleared
+    })
   })
 })
 
 Deno.test('a read tool after a proposal clears and declines it', async () => {
   await rig(async (r) => {
-    const call = await started(r)
-    await call.tool('pause_session', { pc: 3 })
-    assert.equal((await call.tool('get_floor', {})).answer.ok, true)
-    assert.deepEqual(confirmBodies(r).map((b) => b.ok), [false])
-    assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.code, 'nothing_open')
-    assert.ok(!confirmBodies(r).some((b) => b.ok))
+    await withClock(async (skip) => {
+      const call = await started(r)
+      await call.tool('pause_session', { pc: 3 })
+      assert.equal((await call.tool('get_floor', {})).answer.ok, true)
+      assert.deepEqual(confirmBodies(r).map((b) => b.ok), [false])
+      skip(MIN_ANSWER_MS)
+      assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.code, 'nothing_open')
+      assert.ok(!confirmBodies(r).some((b) => b.ok))
+    })
   })
+})
+
+Deno.test('an unknown tool, bad input and a call past the limit each drop the open proposal first', async () => {
+  const cases: { name: string; run: (call: Awaited<ReturnType<typeof started>>) => Promise<string | undefined> }[] = [
+    { name: 'unknown tool', run: async (c) => (await c.tool('no_such_tool', {})).answer.code },
+    { name: 'bad input', run: async (c) => (await c.tool('pause_session', { pc: SECRET_INPUT })).answer.code },
+  ]
+  for (const { name, run } of cases) {
+    await rig(async (r) => {
+      await withClock(async (skip) => {
+        const call = await started(r)
+        await call.tool('pause_session', { pc: 3 })
+        assert.ok(['unknown_tool', 'bad_input'].includes((await run(call)) ?? ''), name)
+        assert.deepEqual(confirmBodies(r).map((b) => b.ok), [false], name) // declined to the app
+        skip(MIN_ANSWER_MS)
+        assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.code, 'nothing_open', name)
+        assert.ok(!confirmBodies(r).some((b) => b.ok), name)
+      })
+    })
+  }
+  await rig(async (r) => {
+    await withClock(async (skip) => {
+      const call = await started(r, { limits: { toolCalls: 2 } })
+      await call.tool('pause_session', { pc: 3 })
+      assert.equal((await call.tool('confirm_action', { decision: 'yes' })).answer.code, 'too_soon') // the second call
+      assert.equal((await call.tool('get_floor', {})).answer.code, 'limit')
+      assert.deepEqual(confirmBodies(r).map((b) => b.ok), [false]) // dropped though refused
+      skip(MIN_ANSWER_MS)
+      assert.ok(!confirmBodies(r).some((b) => b.ok)) // and nothing confirms it later
+    })
+  })
+})
+
+Deno.test('the gateway rules: the action word wins over stop, and confirm waits for the answer', () => {
+  assert.ok(GATEWAY_RULES.includes('"stop it" after "Stop Pool 1?"'))
+  assert.ok(GATEWAY_RULES.includes("The action's own word always wins"))
+  assert.ok(GATEWAY_RULES.includes('when the action itself is something else'))
+  assert.ok(GATEWAY_RULES.includes('never in the same turn as the action tool'))
+  for (const line of GATEWAY_RULES.split('\n')) assert.ok(line.length <= 120, line)
 })
 
 // ask_pixel: the deep brain is a scripted model behind a stubbed fetch.

@@ -6,12 +6,16 @@ import type { Session } from './sessions.ts'
 
 /** The gateway's own rules, appended to the app's prompt when the tools they describe are present. */
 export const GATEWAY_RULES =
-  `confirm_action: after you have read an action back, call this with decision "yes" only when the person clearly said
-yes, and with "no" when they said no. If the result says tap_required, tell them to tap Confirm on their screen, and
-call it again with "yes" when they say they have. Call it only right after an action tool has read something back and
-the person has answered yes or no to that. Only ask the person to confirm what an action tool has just read back; never
-make up a confirmation question yourself. If no tool can do what was asked, say plainly that you can't do that yet and
-list what you can do in a few words.
+  `confirm_action: after you have read an action back, call this with decision "yes" only when the person clearly
+agreed: "yes", "yeah", "okay", "go ahead", "do it", "confirm", or the action's own word said back ("pause" after
+"Pause Pool 1?", "stop it" after "Stop Pool 1?"). The action's own word always wins: if the question was about
+stopping or cancelling something, saying that word back is a yes. Call it with "no" when they said no or don't, or
+"cancel" or "stop" when the action itself is something else. If their answer is unclear, ask once more; if it is a
+new request, follow that instead. If the result says tap_required, tell them to tap Confirm on their screen, and
+call it again with "yes" when they say they have. Call it only after you have read the question out and the person
+has answered it, never in the same turn as the action tool. Only ask the person to confirm what an action tool has
+just read back; never make up a confirmation question yourself. If no tool can do what was asked, say plainly that
+you can't do that yet and list what you can do in a few words.
 ask_pixel: for a question your other tools cannot answer directly (comparisons, several days, "why", anything needing
 more than one look-up), say "One moment" and call this with the person's whole question. Say its answer in your own
 words without changing any figure. Never use it to do an action.`
