@@ -3,7 +3,17 @@
 
 import assert from 'node:assert/strict'
 import { makeServer, readCallEvent } from '../server/main.ts'
-import { buildConfig, chooseTools, DEFAULT_TTS, GATEWAY_RULES } from '../server/voice/config.ts'
+import {
+  ASK_PIXEL,
+  ASK_PIXEL_RULES,
+  buildConfig,
+  chooseTools,
+  CONFIRM_ACTION,
+  CONFIRM_ACTION_RULES,
+  DEFAULT_TTS,
+  GATEWAY_RULES,
+  gatewayRules,
+} from '../server/voice/config.ts'
 import type { Session } from '../server/voice/sessions.ts'
 import { coerce, fixedHandlers, MIN_ANSWER_MS, unwrap } from '../server/voice/tools.ts'
 import type { ToolSpec, VoiceStartRequest } from '../server/types.ts'
@@ -827,6 +837,40 @@ Deno.test('the gateway rules: the action word wins over stop, and confirm waits 
   assert.ok(GATEWAY_RULES.includes('when the action itself is something else'))
   assert.ok(GATEWAY_RULES.includes('never in the same turn as the action tool'))
   for (const line of GATEWAY_RULES.split('\n')) assert.ok(line.length <= 120, line)
+})
+
+Deno.test('the gateway rules: each paragraph only when its tool is listed', () => {
+  const prompt = (specs: ToolSpec[]) =>
+    buildConfig(
+      {
+        callId: 'c',
+        request: { voice: { system: 'You are Pixel.', firstMessage: 'f', llm: { provider: 'p', config: {} } } },
+        specs,
+        toolSecret: 't',
+        eventSecret: 'e',
+      } as unknown as Session,
+      PUBLIC_URL,
+    ).system_prompt as string
+  const read = SPECS.find((spec) => spec.risk === 'read') as ToolSpec
+
+  // Both (a staff call on a deep or hybrid brain): both paragraphs, as before the split.
+  assert.equal(gatewayRules([read, CONFIRM_ACTION, ASK_PIXEL]), GATEWAY_RULES)
+  assert.equal(prompt([read, CONFIRM_ACTION, ASK_PIXEL]), `You are Pixel.\n\n${GATEWAY_RULES}`)
+
+  // confirm_action only (a public caller with join_waitlist on a direct brain): no word about ask_pixel.
+  const confirmOnly = prompt([read, CONFIRM_ACTION])
+  assert.equal(confirmOnly, `You are Pixel.\n\n${CONFIRM_ACTION_RULES}`)
+  assert.ok(!confirmOnly.includes('ask_pixel'))
+
+  // ask_pixel only (reads on a hybrid brain, no action): no word about confirm_action.
+  const askOnly = prompt([read, ASK_PIXEL])
+  assert.equal(askOnly, `You are Pixel.\n\n${ASK_PIXEL_RULES}`)
+  assert.ok(!askOnly.includes('confirm_action'))
+
+  // Neither: the app's prompt alone.
+  assert.equal(gatewayRules([read]), '')
+  assert.equal(prompt([read]), 'You are Pixel.')
+  assert.equal(prompt([]), 'You are Pixel.')
 })
 
 // ask_pixel: the deep brain is a scripted model behind a stubbed fetch.

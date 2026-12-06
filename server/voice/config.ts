@@ -4,8 +4,8 @@
 import type { Brain, ToolSpec } from '../types.ts'
 import type { Session } from './sessions.ts'
 
-/** The gateway's own rules, appended to the app's prompt when the tools they describe are present. */
-export const GATEWAY_RULES =
+/** The gateway's rule for confirm_action, appended to the app's prompt only when confirm_action is listed. */
+export const CONFIRM_ACTION_RULES =
   `confirm_action: after you have read an action back, call this with decision "yes" only when the person clearly
 agreed: "yes", "yeah", "okay", "go ahead", "do it", "confirm", or the action's own word said back ("pause" after
 "Pause Pool 1?", "stop it" after "Stop Pool 1?"). The action's own word always wins: if the question was about
@@ -15,10 +15,25 @@ new request, follow that instead. If the result says tap_required, tell them to 
 call it again with "yes" when they say they have. Call it only after you have read the question out and the person
 has answered it, never in the same turn as the action tool. Only ask the person to confirm what an action tool has
 just read back; never make up a confirmation question yourself. If no tool can do what was asked, say plainly that
-you can't do that yet and list what you can do in a few words.
-ask_pixel: for a question your other tools cannot answer directly (comparisons, several days, "why", anything needing
+you can't do that yet and list what you can do in a few words.`
+
+/** The gateway's rule for ask_pixel, appended to the app's prompt only when ask_pixel is listed. */
+export const ASK_PIXEL_RULES =
+  `ask_pixel: for a question your other tools cannot answer directly (comparisons, several days, "why", anything needing
 more than one look-up), say "One moment" and call this with the person's whole question. Say its answer in your own
 words without changing any figure. Never use it to do an action.`
+
+/** Both rules, as they are appended when both tools are listed (a staff call on a deep or hybrid brain). */
+export const GATEWAY_RULES = `${CONFIRM_ACTION_RULES}\n${ASK_PIXEL_RULES}`
+
+/** The gateway's rules for a call: each tool's paragraph only when that tool is listed, so a call is never told how
+ * to use a tool it does not have (a public caller has confirm_action and no ask_pixel). */
+export function gatewayRules(specs: ToolSpec[]): string {
+  return [
+    specs.includes(CONFIRM_ACTION) ? CONFIRM_ACTION_RULES : '',
+    specs.includes(ASK_PIXEL) ? ASK_PIXEL_RULES : '',
+  ].filter(Boolean).join('\n')
+}
 
 /** The organisers' guide's option 1 speech-to-text (Sarvam, Indian English); used when the app sends none. */
 export const DEFAULT_STT = { provider: 'sarvam', config: { model: 'saaras:v3', language: 'en-IN' } }
@@ -197,12 +212,11 @@ const NEVER_SENT = ['noise_cancellation', 'noise_cancellation_provider', 'noise_
  */
 export function buildConfig(session: Session, publicUrl: string, notes: string[] = []): Record<string, unknown> {
   const { voice } = session.request
-  const hasRules = session.specs.some((spec) => spec === CONFIRM_ACTION || spec === ASK_PIXEL)
   const own: Record<string, unknown> = {
     allow: true, // always said: false refuses the call
     system_prompt: [
       voice.system,
-      hasRules ? GATEWAY_RULES : '',
+      gatewayRules(session.specs),
     ].filter(Boolean).join('\n\n'),
     call_event_webhook: {
       webhook_url: `${publicUrl}/v1/voice/events/${session.eventSecret}`,
