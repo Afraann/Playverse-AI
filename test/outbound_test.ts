@@ -127,7 +127,7 @@ Deno.test('a job is placed: the /call body, the config by its secret, the same a
     assert.deepEqual(sent.phone_numbers, [TO])
     assert.equal(sent.from_number, FROM)
     assert.equal(sent.sip_trunk_id, 'ST_abc123')
-    assert.equal(sent.recording_disclosure, true)
+    assert.equal(sent.recording_disclosure, false)
     assert.equal(sent.noise_cancellation, true)
     assert.match(webhook, /^\/v1\/voice\/outbound\/config\/[A-Za-z0-9_-]{22,}$/)
     assert.ok(sent.webhook_url.startsWith(`${PUBLIC_URL}/v1/voice/outbound/config/`))

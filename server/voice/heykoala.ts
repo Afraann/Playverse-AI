@@ -130,8 +130,9 @@ export const LINE_SETTINGS = {
   noise_cancellation: true,
   noise_cancellation_provider: 'krisp_viva',
   noise_cancellation_level: 75,
-  // "This call may be recorded…" before the greeting: HeyKoala records calls (room_finished carries the links).
-  recording_disclosure: true,
+  // No "This call may be recorded…" before the greeting (the partner, 6 December): the greeting is the first thing heard.
+  // HeyKoala still records calls (room_finished carries the links).
+  recording_disclosure: false,
 }
 
 async function inbound(access: HeyKoalaAccess, method: string, path: string, body?: unknown): Promise<Response> {

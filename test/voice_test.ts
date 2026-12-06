@@ -1140,7 +1140,7 @@ Deno.test('/v1/voice/inbound: connect (with and without previous), remove, not_s
         noise_cancellation: true,
         noise_cancellation_provider: 'krisp_viva',
         noise_cancellation_level: 75,
-        recording_disclosure: true,
+        recording_disclosure: false,
       })
 
       // With the line's key, the registered address carries it; a bad key is refused before HeyKoala is asked.
