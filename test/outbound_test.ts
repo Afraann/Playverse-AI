@@ -279,6 +279,10 @@ Deno.test('line-url: the address with its settings, not_set_up without', async (
     const res = await r.call('/v1/voice/line-url', {}, r.admin)
     assert.deepEqual(await res.json(), { ok: true, url: `${PUBLIC_URL}/v1/voice/line/LINE-secret_1` })
     assert.equal((await r.call('/v1/voice/line-url')).status, 401)
+    const KEY = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
+    const keyed = await r.call('/v1/voice/line-url', { lineKey: KEY }, r.admin)
+    assert.deepEqual(await keyed.json(), { ok: true, url: `${PUBLIC_URL}/v1/voice/line/LINE-secret_1/${KEY}` })
+    assert.equal((await r.call('/v1/voice/line-url', { lineKey: 'nope' }, r.admin)).status, 400)
   }, { env: { VOICE_LINE_SECRET: 'LINE-secret_1' } })
   await rig(async (r) => {
     assert.deepEqual(await (await r.call('/v1/voice/line-url', {}, r.admin)).json(), { ok: false, code: 'not_set_up' })

@@ -1,7 +1,7 @@
 // The agent server: POST /v1/turn (a turn as a stream of events), POST /v1/test (does the model call a tool?),
 // GET /health, and the voice gateway (/v1/voice/*). Every route needs `Authorization: Bearer <AGENT_SERVER_TOKEN>`
 // except /health and the four calls HeyKoala makes: /v1/voice/config (a call's one-time id), /v1/voice/tool/:name
-// (a call's tool secret), /v1/voice/events/:eventSecret (a call's event secret) and /v1/voice/line/:lineSecret (the
+// (a call's tool secret), /v1/voice/events/:eventSecret (a call's event secret) and /v1/voice/line/:lineSecret[/:lineKey] (the
 // phone line's secret, VOICE_LINE_SECRET; the app at VOICE_LINE_URL decides who may call).
 //
 // Environment: AGENT_SERVER_TOKEN (required), ALLOWED_TOOL_ORIGINS (comma-separated), AGENT_HOST (default 127.0.0.1;
@@ -43,6 +43,7 @@ export const MAX_HISTORY_MESSAGES = 60
 export const MAX_SAY_CHARS = 500
 const TEST_TIMEOUT_MS = 20000
 const SESSION_ID = /^[A-Za-z0-9._:-]{1,64}$/
+const LINE_KEY = /^[0-9a-f]{32}$/
 
 export interface ServerOptions {
   env: (name: string) => string | undefined
@@ -94,8 +95,8 @@ export function makeServer(options: ServerOptions): Server {
     if (req.method === 'POST' && toolRoute) return await voiceTool(req, toolRoute[1])
     const eventRoute = pathname.match(/^\/v1\/voice\/events\/([A-Za-z0-9_-]{1,100})$/)
     if (req.method === 'POST' && eventRoute) return await voiceEvent(req, eventRoute[1])
-    const lineRoute = pathname.match(/^\/v1\/voice\/line\/([A-Za-z0-9_-]{1,200})$/)
-    if (req.method === 'POST' && lineRoute) return await voiceLine(req, lineRoute[1])
+    const lineRoute = pathname.match(/^\/v1\/voice\/line\/([A-Za-z0-9_-]{1,200})(?:\/(.*))?$/)
+    if (req.method === 'POST' && lineRoute) return await voiceLine(req, lineRoute[1], lineRoute[2])
 
     const outConfigRoute = pathname.match(/^\/v1\/voice\/outbound\/config\/([A-Za-z0-9_-]{1,100})$/)
     if (req.method === 'POST' && outConfigRoute) return voiceOutboundConfig(outConfigRoute[1])
@@ -105,7 +106,7 @@ export function makeServer(options: ServerOptions): Server {
     if (!(await authorised(req))) return failure('unauthorised', 401)
 
     if (req.method === 'POST' && pathname === '/v1/voice/outbound') return await voiceOutbound(await readBody(req))
-    if (req.method === 'POST' && pathname === '/v1/voice/line-url') return voiceLineUrl()
+    if (req.method === 'POST' && pathname === '/v1/voice/line-url') return voiceLineUrl(await readBody(req))
 
     if (req.method === 'POST' && pathname === '/v1/voice/start') return await voiceStart(await readBody(req))
     if (req.method === 'POST' && pathname === '/v1/voice/inbound') return await voiceInbound(await readBody(req))
@@ -277,10 +278,11 @@ export function makeServer(options: ServerOptions): Server {
   }
 
   /** A phone call: HeyKoala asks which config the number gets; the app decides. Never logs the caller's number. */
-  async function voiceLine(req: Request, secret: string): Promise<Response> {
+  async function voiceLine(req: Request, secret: string, lineKey?: string): Promise<Response> {
     const lineSecret = env('VOICE_LINE_SECRET')?.trim() ?? ''
     const lineUrl = env('VOICE_LINE_URL')?.trim() ?? ''
     if (!lineSecret || !safeEqual(secret, lineSecret)) return failure('not_found', 404)
+    if (lineKey !== undefined && !LINE_KEY.test(lineKey)) return failure('not_found', 404)
     const refuse = (outcome: string) => {
       logVoice({ event: 'line', outcome })
       return json(REFUSED)
@@ -304,7 +306,7 @@ export function makeServer(options: ServerOptions): Server {
         redirect: 'error',
         signal: AbortSignal.timeout(5000),
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ roomName, phoneNumber: caller ?? '' }),
+        body: JSON.stringify({ roomName, phoneNumber: caller ?? '', ...(lineKey !== undefined && { lineKey }) }),
       })
       if (!res.ok) {
         await res.body?.cancel().catch(() => {})
@@ -451,6 +453,8 @@ export function makeServer(options: ServerOptions): Server {
         typeof connect.provider === 'string' && INBOUND_PROVIDERS.includes(connect.provider)
       ? { phoneNumber: connect.phoneNumber, provider: connect.provider }
       : null
+    const lineKey = isRecord(connect) ? connect.lineKey : undefined
+    if (lineKey !== undefined && !(typeof lineKey === 'string' && LINE_KEY.test(lineKey))) return failure('bad_request', 400)
     const previous = body.previous === undefined ? undefined : ids(body.previous)
     const remove = body.remove === undefined ? undefined : ids(body.remove)
     if (previous === null || remove === null) return failure('bad_request', 400)
@@ -471,7 +475,7 @@ export function makeServer(options: ServerOptions): Server {
       const made = await configureInbound(
         access,
         phone!.phoneNumber,
-        `${publicUrl}/v1/voice/line/${lineSecret}`,
+        `${publicUrl}/v1/voice/line/${lineSecret}${lineKey === undefined ? '' : `/${lineKey}`}`,
         phone!.provider,
       )
       logVoice({ event: 'inbound', action: 'connect', outcome: 'ok' })
@@ -578,10 +582,12 @@ export function makeServer(options: ServerOptions): Server {
   }
 
   /** The organisers' line's address, for the app to show; the secret is the phone line's own. */
-  function voiceLineUrl(): Response {
+  function voiceLineUrl(body: unknown): Response {
     const lineSecret = env('VOICE_LINE_SECRET')?.trim() ?? ''
     if (!publicUrl || !/^[A-Za-z0-9_-]{1,200}$/.test(lineSecret)) return json({ ok: false, code: 'not_set_up' })
-    return json({ ok: true, url: `${publicUrl}/v1/voice/line/${lineSecret}` })
+    const lineKey = isRecord(body) ? body.lineKey : undefined
+    if (lineKey !== undefined && !(typeof lineKey === 'string' && LINE_KEY.test(lineKey))) return failure('bad_request', 400)
+    return json({ ok: true, url: `${publicUrl}/v1/voice/line/${lineSecret}${lineKey === undefined ? '' : `/${lineKey}`}` })
   }
 
   // ---- the poller ----

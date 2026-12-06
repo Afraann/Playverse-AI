@@ -30,6 +30,9 @@ Two tools are fixed and belong to the gateway, not the app:
 | `POST /v1/voice/config` | HeyKoala's webhook; accepted only for a known call id, once |
 | `POST /v1/voice/tool/<name>` | HeyKoala's tool calls; bearer is the call's tool secret |
 | `POST /v1/voice/events/<secret>` | HeyKoala's call events; the secret is in the path |
+| `POST /v1/voice/line/<secret>[/<lineKey>]` | the phone line's webhook; the optional `lineKey` (32 lowercase hex) is passed on to the app, anything else is a 404 |
+| `POST /v1/voice/inbound` | the app, with the server token: connects or removes a phone number; `connect.lineKey` (optional) goes into the registered address |
+| `POST /v1/voice/line-url` | the app, with the server token: the line's address, with `{ "lineKey" }` in the body when given |
 | `POST /v1/voice/start` | the app, with the server token: starts a call, returns the room token |
 | `POST /v1/voice/test` | the app, with the server token: checks a voice setup |
 | `POST /v1/turn` | the app, with the server token: one text turn of the tool loop, streamed as server-sent events |

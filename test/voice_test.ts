@@ -1062,6 +1062,25 @@ Deno.test('the phone line: the app decides; every refusal is { allow: false }; a
       request = { ...phone, callId: 'not-hex' }
       assert.deepEqual(await (await ask()).json(), { allow: false })
       assert.equal((await ask('wrong-secret')).status, 404)
+
+      // The line's key: 32 lowercase hex in the path goes to the app in the body; anything else is the same 404.
+      const KEY = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
+      const before = app.seen.length
+      request = { ...phone, callId: newCallId() }
+      const keyed = await r.call(`/v1/voice/line/${LINE}/${KEY}`, { body: { room_name: 'keyed-room', phone_number: NUMBER } })
+      assert.equal((await keyed.json()).allow, true)
+      assert.deepEqual(JSON.parse(app.seen[before].body), { roomName: 'keyed-room', phoneNumber: NUMBER, lineKey: KEY })
+      // A retry for the same room is answered from the cache, whatever the key.
+      const again = await r.call(`/v1/voice/line/${LINE}/${KEY}`, { body: { room_name: 'keyed-room', phone_number: NUMBER } })
+      assert.equal((await again.json()).allow, true)
+      assert.equal(app.seen.length, before + 1)
+      for (const bad of [KEY.toUpperCase(), KEY.slice(1), `${KEY}0`, 'z'.repeat(32), `${KEY}/x`]) {
+        const res = await r.call(`/v1/voice/line/${LINE}/${bad}`, { body: { room_name: 'bad-key', phone_number: NUMBER } })
+        assert.equal(res.status, 404)
+      }
+      assert.equal((await r.call(`/v1/voice/line/wrong-secret/${KEY}`, { body: { room_name: 'x' } })).status, 404)
+      assert.equal(app.seen.length, before + 1)
+      assert.ok(!r.lines.join('|').includes(KEY))
     }, { env })
     await rig(async (r) => {
       const res = await r.call(`/v1/voice/line/${LINE}`, { body: { room_name: 'r', phone_number: NUMBER } })
@@ -1123,6 +1142,17 @@ Deno.test('/v1/voice/inbound: connect (with and without previous), remove, not_s
         noise_cancellation_level: 75,
         recording_disclosure: true,
       })
+
+      // With the line's key, the registered address carries it; a bad key is refused before HeyKoala is asked.
+      const KEY = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
+      seen.length = 0
+      res = await ask({ heykoala: access, connect: { ...connect, lineKey: KEY } })
+      assert.equal((await res.json()).ok, true)
+      assert.equal(JSON.parse(seen[0].body).webhook_url, `${PUBLIC_URL}/v1/voice/line/${LINE}/${KEY}`)
+      for (const bad of ['ABC', KEY.toUpperCase(), 5, null]) {
+        assert.equal((await ask({ heykoala: access, connect: { ...connect, lineKey: bad } })).status, 400)
+      }
+      assert.equal(seen.length, 1)
 
       seen.length = 0
       deleteStatus = 404 // already gone: fine
